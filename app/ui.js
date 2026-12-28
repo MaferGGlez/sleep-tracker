@@ -876,7 +876,7 @@
     if (!done) { say('This device is out of storage for the app, so nothing was imported.'); return; }
     const skipped = p.badDates + p.badLines;
     const found = [[p.samples.length, 'sleep'], [p.vitals.hr.n, 'heart rate'], [p.vitals.hrv.n, 'HRV'], [p.vitals.rr.n, 'breathing'], [p.vitals.temp.n, 'temperature']];
-    say(h('b', {}, done.added || done.updated ? `Added ${count(done.added, 'night')}, updated ${done.updated}.` : done.body ? 'Your nights were already up to date.' : 'Already up to date.'),
+    say(h('b', {}, done.added || done.updated ? `Added ${count(done.added, 'night')}, updated ${done.updated}.` : done.body ? 'No new nights.' : skipped || lists.length ? 'Nothing new was added.' : 'Already up to date.'),
       done.body ? `Body signals added to ${count(done.body, 'night')}.` : null,
       `Entries read: ${found.filter(([n]) => n).map(([n, what]) => `${n} ${what}`).join(', ')}.`,
       lists,
@@ -885,9 +885,23 @@
       done.nights[today()] || data.nights[today()] ? null : missingNight(p));
   }
 
-  function oddNote({ why, line }) {
+  function dateNote({ which, text, trouble, name }) {
+    const label = which === 'start' ? 'Start Date' : 'End Date';
+    const where = name ? ` in the ${name} part` : '';
+    // Spells out anything unusual, because it can look identical on screen.
+    const strange = [...new Set(text.replace(/[ -~]/g, ''))].slice(0, 4).map((c) => `U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`);
+    return {
+      notime: `The ${label}${where} has a day but no time. In the shortcut, tap that ${label} and turn on the time under ISO 8601. Each date has its own setting.`,
+      empty: `The ${label}${where} is empty.`,
+      several: `Several dates${where} came through on one line. They need to be on separate lines.`,
+      notdate: `\u201c${text.slice(0, 40)}\u201d is where the ${label}${where} should be. In the shortcut, tap that spot and pick ${label}.`,
+      format: `The ${label}${where} isn't in a format the app knows. In the shortcut, tap that ${label} and check it's ISO 8601 with the time on.${strange.length ? ` It contains unusual characters: ${strange.join(', ')}.` : ''}`,
+    }[trouble];
+  }
+  function oddNote(p) {
+    const { why, line } = p;
     const fix = {
-      date: 'Its dates need fixing: in the shortcut, set every date to ISO 8601 and turn on the time.',
+      date: why === 'date' ? dateNote(p) : '',
       order: "It doesn't end after it starts. In the shortcut, check that the end uses End Date, not Start Date.",
       value: "Its number doesn't fit that signal.",
       line: '',

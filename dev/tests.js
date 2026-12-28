@@ -389,6 +389,16 @@ test('lists: data on the heading line, a missing title, and lines worth showing'
   eq(S.parse('4 Mar|4 Mar|Core|W').odd.why, 'date');
 });
 
+test('dates with hidden marks, odd spaces and dashes are read, and the rest are explained', () => {
+  const want = Date.UTC(2026, 11, 28, 7, 5);
+  for (const d of ['2026-12-28T01:05:00-06:00', '\u200e2026-12-28T01:05:00-06:00\u200f', '2026-12-28T01:05:00\u221206:00', '2026\u201112\u201128T01:05:00-06:00',
+    '2026-12-28\u202f01:05:00\u00a0-06:00', '2026-12-28T01:05:00-06', '2026-12-28T01:05:00,000-0600', '2026-12-28t07:05:00z', '\ufffc2026-12-28T01:05-06:00']) eq(S.parseDate(d), want, escape(d));
+  eq(['2026-12-28', '20261228', '', 'Core', '28 Dec 2026 at 1:05', '2026-12-28T01:05:00-06:00 2026-12-28T01:15:00-06:00', '2026-12-28T01:05:00Z'].map(S.dateTrouble),
+    ['notime', 'notime', 'empty', 'notdate', 'format', 'several', null]);
+  const p = S.parse('#Sleep\n#Start\n2026-12-28T01:05:00-06:00\n#End\n2026-12-28\n#Value\nCore\n#Source\nW');
+  eq([p.odd.which, p.odd.trouble, p.odd.name], ['end', 'notime', 'Sleep']);
+});
+
 const failed = results.filter((r) => !r[0]).length;
 document.getElementById('summary').textContent = failed ? `${failed} of ${results.length} failed` : `All ${results.length} passed`;
 for (const [ok, name] of results) {

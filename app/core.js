@@ -46,17 +46,30 @@
     return LOOKUP[bare] || null;
   }
 
+  const DATE = /^(\d{4})-(\d\d)-(\d\d)[T\s]+(\d\d):(\d\d)(?::(\d\d)(?:[.,]\d+)?)?\s*(Z|[+-]\d\d(?::?\d\d)?)?$/i;
+  // Copied text can carry invisible marks, odd spaces and typographic dashes.
+  const plain = (text) => text.normalize('NFKC').replace(/[\p{Cf}\uFFFC]/gu, '').replace(/[\u2010-\u2015\u2212]/g, '-').trim();
   function parseDate(text) {
-    const m = /^(\d{4})-(\d\d)-(\d\d)[T\s]+(\d\d):(\d\d)(?::(\d\d)(?:\.\d+)?)?\s*(Z|[+-]\d\d:?\d\d)?$/.exec(text.trim());
+    const m = DATE.exec(text.trim()) || DATE.exec(plain(text));
     if (!m) return NaN;
     const [, y, mo, d, h, mi, s = 0, zone] = m;
     if (!zone) return new Date(+y, mo - 1, +d, +h, +mi, +s).getTime();
     let offset = 0;
-    if (zone !== 'Z') {
+    if (zone.toUpperCase() !== 'Z') {
       const digits = zone.slice(1).replace(':', '');
       offset = (zone[0] === '-' ? -1 : 1) * (+digits.slice(0, 2) * 60 + +digits.slice(2));
     }
     return Date.UTC(+y, mo - 1, +d, +h, +mi, +s) - offset * MIN;
+  }
+
+  // Why a date can't be read, so the app can say what to change. Null if it can.
+  function dateTrouble(text) {
+    if (!Number.isNaN(parseDate(text))) return null;
+    const t = plain(text);
+    if (!t) return 'empty';
+    if (/^\d{4}-?\d\d-?\d\d$/.test(t)) return 'notime';
+    if ((t.match(/\d{4}-\d\d-\d\d/g) || []).length > 1) return 'several';
+    return /\d/.test(t) ? 'format' : 'notdate';
   }
 
   // The shortcut's text comes in two shapes, and one text may hold both.
@@ -72,11 +85,11 @@
     const S = root.Sleep;
     const out = { samples: [], vitals: S.newBags(), unknown: {}, unknownTypes: {}, untyped: 0, badDates: 0, badLines: 0, lists: [], odd: null };
     // Keeps the first line that couldn't be read, so the app can show it.
-    const odd = (why, line) => { out.odd = out.odd || { why, line }; };
+    const odd = (why, line, more) => { out.odd = out.odd || { why, line, ...more }; };
     const take = (from, to, value, source, type) => {
       const start = parseDate(from);
       const end = parseDate(to);
-      if (Number.isNaN(start) || Number.isNaN(end)) { out.badDates++; odd('date', [from, to, value].join(' | ')); return; }
+      if (Number.isNaN(start) || Number.isNaN(end)) { out.badDates++; const which = Number.isNaN(start) ? 'start' : 'end'; const text = which === 'start' ? from : to; odd('date', [from, to, value].join(' | '), { which, text, trouble: dateTrouble(text), name: type }); return; }
       const number = /^\d+(?:[.,]\d+)?/.exec(value);
       if (number && !(LOOKUP[value] && (!type || isSleep(type)))) {
         if (!type) { out.untyped++; return; }
@@ -385,7 +398,7 @@
 
   root.Sleep = {
     MIN, WINDOW, DECAY, MIN_NIGHTS, DEBT_TARGET,
-    dateKey, addDays, midnight, tidyLabel, stageOf, parseDate, parse,
+    dateKey, addDays, midnight, tidyLabel, stageOf, parseDate, dateTrouble, parse,
     buildNights, whyNoNight, mergeNights, manualNight, metrics, totalAsleep, quality,
     debtOn, debtIfSleep, latest, suggestNeed, usable,
   };
