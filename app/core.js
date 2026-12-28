@@ -1,0 +1,319 @@
+// All the sleep maths. No screen code and no storage in here, so it can be tested alone.
+(function (root) {
+  'use strict';
+
+  const MIN = 60000;
+  const WINDOW = 14;        // nights that count towards debt
+  const DECAY = 0.88;       // each older night counts 12% less than the one after it
+  const MIN_NIGHTS = 4;     // fewer recorded nights than this and we don't show a debt
+  const DEBT_TARGET = 300;  // 5 hours, in minutes
+  const SESSION_GAP = 60;   // minutes without data that split one sleep from the next
+
+  // ---------- dates ----------
+  const pad = (n) => String(n).padStart(2, '0');
+  const dateKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const addDays = (key, n) => {
+    const [y, m, d] = key.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+  };
+  const midnight = (key) => {
+    const [y, m, d] = key.split('-').map(Number);
+    return new Date(y, m - 1, d).getTime();
+  };
+
+  // ---------- reading the shortcut's text ----------
+  // Stage codes: d deep, r REM, c core, s asleep (no stage known), a awake, b in bed
+  const LABELS = {
+    d: ['deep', 'profundo', 'profunda', '4'],
+    r: ['rem', '5'],
+    c: ['core', 'light', 'esencial', 'ligero', 'basico', 'principal', '3'],
+    s: ['asleep', 'unspecified', 'dormido', 'dormida', '1'],
+    a: ['awake', 'despierto', 'despierta', '2'],
+    b: ['in bed', 'inbed', 'en la cama', 'en cama', '0'],
+  };
+  const LOOKUP = {};
+  for (const code in LABELS) for (const word of LABELS[code]) LOOKUP[word] = code;
+
+  const tidyLabel = (label) =>
+    label.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+      .replace(/[()\-_:,]/g, ' ').replace(/\s+/g, ' ').trim();
+
+  function stageOf(label, custom) {
+    const t = tidyLabel(label);
+    if (custom && Object.prototype.hasOwnProperty.call(custom, t)) return custom[t];
+    if (LOOKUP[t]) return LOOKUP[t];
+    const bare = t.replace(/\b(asleep|sleep|sueno|fase|stage|de)\b/g, '').replace(/\s+/g, ' ').trim();
+    return LOOKUP[bare] || null;
+  }
+
+  function parseDate(text) {
+    const m = /^(\d{4})-(\d\d)-(\d\d)[T\s]+(\d\d):(\d\d)(?::(\d\d)(?:\.\d+)?)?\s*(Z|[+-]\d\d:?\d\d)?$/.exec(text.trim());
+    if (!m) return NaN;
+    const [, y, mo, d, h, mi, s = 0, zone] = m;
+    if (!zone) return new Date(+y, mo - 1, +d, +h, +mi, +s).getTime();
+    let offset = 0;
+    if (zone !== 'Z') {
+      const digits = zone.slice(1).replace(':', '');
+      offset = (zone[0] === '-' ? -1 : 1) * (+digits.slice(0, 2) * 60 + +digits.slice(2));
+    }
+    return Date.UTC(+y, mo - 1, +d, +h, +mi, +s) - offset * MIN;
+  }
+
+  // Each line: start | end | stage | source
+  function parse(text, custom) {
+    const out = { samples: [], unknown: {}, badDates: 0, badLines: 0 };
+    for (const raw of String(text).split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line) continue;
+      const parts = line.split('|').map((p) => p.trim());
+      if (parts.length < 3) { out.badLines++; continue; }
+      const start = parseDate(parts[0]);
+      const end = parseDate(parts[1]);
+      if (Number.isNaN(start) || Number.isNaN(end)) { out.badDates++; continue; }
+      if (end <= start || end - start > 24 * 60 * MIN) { out.badLines++; continue; }
+      const stage = stageOf(parts[2], custom);
+      if (!stage) {
+        const t = tidyLabel(parts[2]);
+        out.unknown[t] = (out.unknown[t] || 0) + 1;
+        continue;
+      }
+      out.samples.push({ start, end, stage, source: parts[3] || '' });
+    }
+    return out;
+  }
+
+  // ---------- samples -> nights ----------
+  const isStaged = (st) => st === 'd' || st === 'r' || st === 'c';
+  const isAsleep = (st) => isStaged(st) || st === 's';
+  const RANK = { d: 5, r: 4, c: 3, a: 2, s: 1, b: 0 };
+
+  // Lay overlapping samples on a one-minute strip; the most specific stage wins each minute.
+  function toSession(group) {
+    const start = Math.round(Math.min(...group.map((s) => s.start)) / MIN);
+    const end = Math.round(Math.max(...group.map((s) => s.end)) / MIN);
+    const strip = new Array(end - start).fill('b');
+    for (const s of group) {
+      const from = Math.round(s.start / MIN) - start;
+      const to = Math.round(s.end / MIN) - start;
+      for (let i = from; i < to; i++) if (RANK[s.stage] > RANK[strip[i]]) strip[i] = s.stage;
+    }
+    const first = strip.findIndex(isAsleep);
+    if (first < 0) return null;
+    let last = strip.length - 1;
+    while (!isAsleep(strip[last])) last--;
+    const segs = [];
+    for (let i = first; i <= last; i++) {
+      const st = strip[i] === 'b' ? 'a' : strip[i];
+      const prev = segs[segs.length - 1];
+      if (prev && prev[1] === st) prev[0]++; else segs.push([1, st]);
+    }
+    return { start: (start + first) * MIN, segs };
+  }
+
+  const spanOf = (ses) => ses.segs.reduce((n, s) => n + s[0], 0);
+  const asleepOf = (ses) => ses.segs.reduce((n, s) => n + (isAsleep(s[1]) ? s[0] : 0), 0);
+  const stagedOf = (ses) => ses.segs.reduce((n, s) => n + (isStaged(s[1]) ? s[0] : 0), 0);
+
+  // A sleep belongs to the day it ends. One that starts late in the evening and ends before
+  // midnight is the first half of a broken night, so it goes with the next day.
+  function dayOf(ses) {
+    const start = new Date(ses.start);
+    const endKey = dateKey(new Date(ses.start + spanOf(ses) * MIN));
+    return dateKey(start) === endKey && start.getHours() >= 20 ? addDays(endKey, 1) : endKey;
+  }
+
+  function buildNights(samples) {
+    const bySource = new Map();
+    for (const s of samples) {
+      if (!bySource.has(s.source)) bySource.set(s.source, []);
+      bySource.get(s.source).push(s);
+    }
+    const days = {}; // date -> source -> sessions
+    for (const [source, all] of bySource) {
+      const staged = all.some((s) => isStaged(s.stage));
+      const list = (staged ? all.filter((s) => s.stage !== 'b') : all.slice()).sort((a, b) => a.start - b.start);
+      let group = [];
+      let end = -Infinity;
+      const flush = () => {
+        const ses = group.length ? toSession(group) : null;
+        if (ses && asleepOf(ses) >= 10) {
+          const day = dayOf(ses);
+          ((days[day] = days[day] || {})[source] = days[day][source] || []).push(ses);
+        }
+        group = [];
+      };
+      for (const s of list) {
+        if (s.start - end > SESSION_GAP * MIN) { flush(); end = -Infinity; }
+        group.push(s);
+        end = Math.max(end, s.end);
+      }
+      flush();
+    }
+    // Several apps can record the same night. Use one source per day, never the sum.
+    const nights = {};
+    for (const day in days) {
+      let best = null;
+      for (const source in days[day]) {
+        const sessions = days[day][source];
+        const score = sessions.reduce((n, s) => n + stagedOf(s) * 10000 + asleepOf(s), 0);
+        if (!best || score > best.score) best = { score, source, sessions };
+      }
+      nights[day] = { source: best.source, sessions: best.sessions };
+    }
+    return nights;
+  }
+
+  // fillOnly: for old history files. Adds missing nights and completes partial ones, nothing else.
+  function mergeNights(existing, incoming, fillOnly) {
+    const nights = { ...existing };
+    const dates = Object.keys(incoming).sort();
+    let added = 0;
+    let updated = 0;
+    dates.forEach((date, i) => {
+      const old = nights[date];
+      if (!old) { nights[date] = incoming[date]; added++; return; }
+      if (old.manual) return;
+      // The oldest night in an export is often cut in half by the "last 30 days" filter.
+      if ((i === 0 || fillOnly) && totalAsleep(old) >= totalAsleep(incoming[date])) return;
+      const next = { ...incoming[date] };
+      if (old.skip) next.skip = true;
+      if (JSON.stringify(next) !== JSON.stringify(old)) updated++;
+      nights[date] = next;
+    });
+    return { nights, added, updated };
+  }
+
+  function manualNight(startMs, endMs, awakeMin) {
+    const span = Math.round((endMs - startMs) / MIN);
+    const awake = Math.min(Math.max(0, Math.round(awakeMin || 0)), Math.max(0, span - 2));
+    const half = Math.floor((span - awake) / 2);
+    const segs = awake ? [[half, 's'], [awake, 'a'], [span - awake - half, 's']] : [[span, 's']];
+    return { manual: true, source: 'Added by hand', sessions: [{ start: startMs, segs }] };
+  }
+
+  // ---------- one night ----------
+  const totalAsleep = (night) => night.sessions.reduce((n, s) => n + asleepOf(s), 0);
+
+  function metrics(date, night) {
+    const main = night.sessions.reduce((a, b) => (asleepOf(b) > asleepOf(a) ? b : a));
+    const span = spanOf(main);
+    const asleep = asleepOf(main);
+    const stage = { d: 0, r: 0, c: 0, s: 0, a: 0 };
+    let wakeups = 0;
+    for (const [len, st] of main.segs) {
+      stage[st] += len;
+      if (st === 'a' && len >= 5) wakeups++;
+    }
+    const total = totalAsleep(night);
+    return {
+      date, main, span, asleep, stage, wakeups, total,
+      naps: total - asleep,
+      staged: stagedOf(main) > asleep / 2,
+      efficiency: asleep / span,
+      bed: main.start,
+      wake: main.start + span * MIN,
+      // middle of the sleep, in minutes from that day's midnight
+      middle: (main.start - midnight(date)) / MIN + span / 2,
+    };
+  }
+
+  const median = (list) => {
+    const s = [...list].sort((a, b) => a - b);
+    const h = s.length >> 1;
+    return s.length % 2 ? s[h] : (s[h - 1] + s[h]) / 2;
+  };
+  const ramp = (v, zero, full) => Math.min(1, Math.max(0, (v - zero) / (full - zero)));
+  const usable = (nights, date) => nights[date] && !nights[date].skip;
+
+  // Score out of 100. Parts that can't be measured are left out and the rest rescaled.
+  function quality(date, nights) {
+    const night = nights[date];
+    if (!night) return null;
+    const m = metrics(date, night);
+    if (m.asleep < 180) return null;
+    const parts = [];
+    if (m.staged) {
+      parts.push({ id: 'deep', name: 'Deep sleep', weight: 20, value: m.stage.d, unit: 'min', got: ramp(m.stage.d, 15, 60) });
+      parts.push({ id: 'rem', name: 'REM sleep', weight: 20, value: m.stage.r, unit: 'min', got: ramp(m.stage.r, 30, 90) });
+    }
+    parts.push({ id: 'efficiency', name: 'Asleep through the night', weight: 25, value: m.efficiency, unit: '%', got: ramp(m.efficiency, 0.75, 0.95) });
+    if (!night.manual) {
+      parts.push({ id: 'wakeups', name: 'Long wake-ups', weight: 15, value: m.wakeups, unit: 'count', got: ramp(m.wakeups, 4, 0) });
+    }
+    const earlier = [];
+    for (let i = 1; i <= WINDOW; i++) {
+      const k = addDays(date, -i);
+      if (usable(nights, k)) {
+        const e = metrics(k, nights[k]);
+        if (e.asleep >= 180) earlier.push(e.middle);
+      }
+    }
+    if (earlier.length >= 5) {
+      const off = Math.abs(m.middle - median(earlier));
+      parts.push({ id: 'timing', name: 'Usual timing', weight: 20, value: off, unit: 'off', got: ramp(off, 150, 30) });
+    }
+    const weight = parts.reduce((n, p) => n + p.weight, 0);
+    const score = Math.round((parts.reduce((n, p) => n + p.weight * p.got, 0) / weight) * 100);
+    return { score, parts, metrics: m, partial: weight < 100 };
+  }
+
+  // ---------- debt ----------
+  // Shortfall against need over 14 nights, recent nights weighted more. Extra sleep pays it back.
+  // Nights without data are assumed to be like the recorded ones, not zero sleep.
+  function debtOn(date, nights, need) {
+    let owed = 0;
+    let seen = 0;
+    let all = 0;
+    let recorded = 0;
+    const days = [];
+    for (let i = 0; i < WINDOW; i++) {
+      const key = addDays(date, -i);
+      const w = Math.pow(DECAY, i);
+      all += w;
+      if (usable(nights, key)) {
+        const slept = totalAsleep(nights[key]);
+        owed += w * (need - slept);
+        seen += w;
+        recorded++;
+        days.unshift({ date: key, slept, diff: slept - need });
+      } else {
+        days.unshift({ date: key, slept: null, diff: null });
+      }
+    }
+    const minutes = recorded >= MIN_NIGHTS ? Math.max(0, Math.round((owed / seen) * all)) : null;
+    return { date, minutes, recorded, days };
+  }
+
+  function latest(nights, today) {
+    return Object.keys(nights).filter((k) => k <= today && usable(nights, k)).sort().pop() || null;
+  }
+
+  function debtIfSleep(minutes, nights, need, today) {
+    const tonight = addDays(today, 1);
+    const imagined = { ...nights, [tonight]: manualNight(0, minutes * MIN, 0) };
+    return debtOn(tonight, imagined, need).minutes;
+  }
+
+  // ---------- sleep need ----------
+  // Average of your longest quarter of nights. Rough, so it's only ever offered, not applied.
+  function suggestNeed(nights, today) {
+    const from = addDays(today, -90);
+    const totals = Object.keys(nights)
+      .filter((k) => k > from && k <= today && usable(nights, k))
+      .map((k) => totalAsleep(nights[k]))
+      .sort((a, b) => a - b);
+    const required = 28;
+    if (totals.length < required) return { count: totals.length, required, minutes: null };
+    const longest = totals.slice(-Math.ceil(totals.length / 4));
+    const typical = longest.reduce((a, b) => a + b, 0) / longest.length;
+    const minutes = Math.min(570, Math.max(420, Math.round(typical / 15) * 15));
+    return { count: totals.length, required, minutes };
+  }
+
+  root.Sleep = {
+    MIN, WINDOW, DECAY, MIN_NIGHTS, DEBT_TARGET,
+    dateKey, addDays, midnight, tidyLabel, stageOf, parseDate, parse,
+    buildNights, mergeNights, manualNight, metrics, totalAsleep, quality,
+    debtOn, debtIfSleep, latest, suggestNeed, usable,
+  };
+})(typeof window !== 'undefined' ? window : globalThis);

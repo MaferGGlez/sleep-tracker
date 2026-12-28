@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Raccoon sheet</title>
+<link rel="stylesheet" href="../app/style.css">
+<style>body{margin:0} .row{display:flex;gap:0} .row>div{padding:24px;flex:1;display:flex;gap:16px;align-items:end;background:#fff} .row>div.d{background:#191919} .mascot{width:150px} #icon{width:180px;height:180px;border-radius:40px;overflow:hidden;margin:24px}</style>
+<div class="row"><div id="light"></div></div><div class="row"><div id="dark" class="d"></div></div><div id="icon"></div>
+<script src="../app/mascot.js"></script>
+<script>
+for (const id of ['light', 'dark']) for (const m of ['good', 'warn', 'bad']) document.getElementById(id).append(Mascot.draw(m));
+document.getElementById('icon').innerHTML = Mascot.icon();
+</script>
