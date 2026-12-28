@@ -291,6 +291,42 @@ test('health export: body signals are read however the file is chopped up', () =
   }
 });
 
+test('check-in: only valid answers are kept', () => {
+  eq([S.cleanMorning({ fell: 0, rested: 5 }), S.cleanMorning({ fell: 4, rested: 0 }), S.cleanMorning({ rested: 2, x: 1 }), S.cleanMorning(null), S.cleanMorning({ fell: '1' })],
+    [{ fell: 0, rested: 5 }, null, { rested: 2 }, null, null]);
+});
+test('check-in: averages, slow nights, and the watch score on good and bad mornings', () => {
+  const n = {};
+  const m = {};
+  for (let i = 0; i < 20; i++) {
+    const k = S.addDays('2026-03-20', -i);
+    n[k] = S.manualNight(S.midnight(k), S.midnight(k) + 480 * S.MIN, i % 2 ? 120 : 0);
+    m[k] = { fell: i % 2 ? 2 : 1, rested: i % 2 ? 2 : 4 };
+  }
+  delete m['2026-03-20'].rested;
+  m['2026-01-01'] = { fell: 3, rested: 1 };
+  const f = S.feeling(m, n, '2026-03-20', 30);
+  eq([f.rested, f.fell, f.slow, f.good.nights, f.bad.nights], [19, 20, 10, 9, 10]);
+  near(f.average, 56 / 19, 0.001, 'average');
+  if (!(f.good.quality > f.bad.quality)) throw new Error('broken nights should score lower');
+  const few = S.feeling({ '2026-03-20': { rested: 5 } }, n, '2026-03-20', 30);
+  eq([few.good.nights, few.good.quality, few.average], [1, null, 5]);
+  eq(S.feeling({}, n, '2026-03-20', 30).average, null);
+});
+test('tags: compares how rested you felt, and copes without check-ins', () => {
+  const n = {};
+  const tags = {};
+  const m = {};
+  for (let i = 0; i < 12; i++) {
+    const k = S.addDays('2026-03-20', -i);
+    n[k] = S.manualNight(S.midnight(k), S.midnight(k) + 480 * S.MIN, 0);
+    m[k] = { rested: i < 5 ? 2 : 4 };
+    if (i < 5) tags[k] = ['Stress'];
+  }
+  const r = S.impact(tags, n, [], '2026-03-20', m)[0];
+  eq([r.on.rested, r.off.rested, S.impact(tags, n, [], '2026-03-20')[0].on.rested], [2, 4, null]);
+});
+
 const failed = results.filter((r) => !r[0]).length;
 document.getElementById('summary').textContent = failed ? `${failed} of ${results.length} failed` : `All ${results.length} passed`;
 for (const [ok, name] of results) {

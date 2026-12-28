@@ -6,7 +6,7 @@
   const SHORTCUT = 'Sleep Export';
 
   // ---------- saved data (this device only) ----------
-  const blank = () => ({ nights: {}, need: 480, labels: {}, types: {}, tags: {}, myTags: [], cant: [], lastImport: null });
+  const blank = () => ({ nights: {}, need: 480, labels: {}, types: {}, tags: {}, myTags: [], cant: [], mornings: {}, lastImport: null });
 
   const isDate = (k) => /^\d{4}-\d\d-\d\d$/.test(k);
   const tidyTag = (t) => String(t).replace(/\s+/g, ' ').trim().slice(0, 30);
@@ -38,6 +38,10 @@
     }
     if (Array.isArray(raw.myTags)) out.myTags = [...new Set(raw.myTags.map(tidyTag).filter(Boolean))].slice(0, 30);
     if (Array.isArray(raw.cant)) out.cant = raw.cant.filter((x) => Number.isFinite(x) && x > 0).sort((a, b) => a - b);
+    for (const [date, m] of Object.entries(raw.mornings || {})) {
+      const answers = isDate(date) ? S.cleanMorning(m) : null;
+      if (answers) out.mornings[date] = answers;
+    }
     for (const [date, n] of Object.entries(raw.nights || {})) {
       if (!isDate(date) || !n || !Array.isArray(n.sessions) || !n.sessions.length) continue;
       const ok = n.sessions.every((s) => Number.isFinite(s.start) && Array.isArray(s.segs) && s.segs.length &&
@@ -53,7 +57,7 @@
   }
 
   // If a file failed to load or the saved data can't be read, show that and never save over it.
-  const ready = !!(S && S.KINDS && S.TAGS && S.quality && window.HealthFile && window.Mascot);
+  const ready = !!(S && S.KINDS && S.TAGS && S.feeling && S.quality && window.HealthFile && window.Mascot);
   let broken = false;
   let data = blank();
   if (DEMO && ready) {
@@ -65,6 +69,10 @@
       const list = [i % 8 === 2 && 'Alcohol', i % 6 === 3 && 'Late coffee', i % 19 === 4 && 'Stress'].filter(Boolean);
       if (list.length) data.tags[key] = list;
       if (i % 13 === 3) data.cant.unshift(S.midnight(key) + 25 * 60000);
+      if (i && data.nights[key]) {
+        const rested = Math.round(3 + (S.totalAsleep(data.nights[key]) - 415) / 40 + (i % 3) - 1);
+        data.mornings[key] = { fell: i % 13 === 3 ? 3 : [0, 1, 0, 2, 1][i % 5], rested: Math.max(1, Math.min(5, rested)) };
+      }
     }
     data.lastImport = Date.now();
   } else {
@@ -79,7 +87,7 @@
     try { localStorage.setItem(KEY, JSON.stringify(data)); return true; } catch { return false; }
   }
 
-  const ui = { tab: 'today', range: 30, tonight: null, signal: 'hr', tagNight: null };
+  const ui = { tab: 'today', range: 30, tonight: null, signal: 'hr', tagNight: null, checkedIn: null };
   const today = () => S.dateKey(new Date());
 
   // ---------- small helpers ----------
@@ -449,15 +457,95 @@
   function cantCard() {
     const last = data.cant[data.cant.length - 1];
     const recent = last && Date.now() - last < 8 * 3600000;
+    // No clock times here: checking the time at night makes it harder to drift off.
     return h('section', { class: 'card' }, h('h2', {}, "Can't sleep?"),
-      recent ? h('div', { class: 'row', role: 'status' }, h('p', {}, `Logged at ${clock(last)}.`),
+      recent ? h('div', { class: 'row', role: 'status' }, h('p', {}, 'Logged.'),
         h('button', { class: 'link', onclick: () => { data.cant.pop(); save(); render(); } }, 'Undo'))
-        : h('p', { class: 'muted' }, "Tap when you've been trying to fall asleep for a while."),
-      h('button', { class: recent ? 'btn wide' : 'btn main wide', onclick: () => {
-        if (last && Date.now() - last < 5 * 60000) return; // a double tap isn't a second time
-        data.cant.push(Date.now());
-        save(); render();
-      } }, recent ? 'Still awake, log again' : "I can't sleep"));
+        : h('p', { class: 'muted' }, "Tap when you've been trying to fall asleep for a while. It logs the night and opens a dim screen with what to do next."),
+      h('button', { class: 'btn main wide', onclick: () => {
+        const isNew = !last || Date.now() - last >= 5 * 60000; // a double tap isn't a second time
+        if (isNew) { data.cant.push(Date.now()); save(); render(); }
+        openCalm(isNew);
+      } }, "I can't sleep"));
+  }
+
+  // A dark screen with no numbers on it, for the middle of the night.
+  const calm = $('calm');
+  const bars = [...document.querySelectorAll('meta[name="theme-color"]')].map((m) => [m, m.content]);
+  function openCalm(isNew) {
+    calm.replaceChildren(h('div', { class: 'calm' },
+      window.Mascot.draw('bad'),
+      h('h2', { id: 'calm-title', tabindex: -1, autofocus: true }, "It's logged. You can stop trying to sleep for now."),
+      h('ol', {},
+        h('li', {}, h('b', {}, 'Get out of bed'), " if you've been awake for a while, or you're getting frustrated. Don't check the time, a guess is fine."),
+        h('li', {}, h('b', {}, 'Do something quiet in low light.'), ' Read a few pages, listen to something calm, or fold some clothes.'),
+        h('li', {}, h('b', {}, 'Go back when you feel sleepy.'), ' If sleep still doesn\'t come, do the same again.'),
+        h('li', {}, h('b', {}, 'Get up at your usual time'), ' in the morning, even if tonight is short.')),
+      h('p', {}, 'You can lock your phone now.'),
+      h('div', { class: 'row' },
+        h('button', { class: 'link', onclick: () => calm.close() }, 'Back to the app'),
+        isNew ? h('button', { class: 'link', onclick: () => { data.cant.pop(); save(); render(); calm.close(); } }, 'I tapped by mistake') : null)));
+    for (const [m] of bars) m.content = '#0a0705';
+    if (!calm.open) calm.showModal();
+    calm.scrollTop = 0;
+  }
+  calm.addEventListener('close', () => { for (const [m, color] of bars) m.content = color; });
+
+  // ---------- morning check-in ----------
+  function saidLine(date) {
+    const m = data.mornings[date];
+    if (!m) return null;
+    return [m.rested ? `Felt ${S.RESTED[m.rested - 1].toLowerCase()}` : null,
+      m.fell == null ? null : `took ${S.FELL[m.fell].toLowerCase()} to fall asleep`].filter(Boolean).join(', ').replace(/^t/, 'T') + '.';
+  }
+
+  function checkInFields(date, after) {
+    const ask = (title, key, names, first) => h('div', { class: 'ask' }, h('h3', {}, title),
+      h('div', { class: 'chips', role: 'group', 'aria-label': title }, names.map((name, i) => {
+        const value = i + first;
+        const chip = h('button', { class: 'chip', 'aria-pressed': String((data.mornings[date] || {})[key] === value), onclick: () => {
+          const m = { ...data.mornings[date] };
+          if (m[key] === value) delete m[key]; else m[key] = value;
+          if (Object.keys(m).length) data.mornings[date] = m; else delete data.mornings[date];
+          save();
+          for (const other of chip.parentNode.children) other.setAttribute('aria-pressed', String(other === chip && m[key] === value));
+          if (after) after();
+        } }, name);
+        return chip;
+      })));
+    return [ask('How rested do you feel?', 'rested', S.RESTED, 1), ask('How long did you take to fall asleep?', 'fell', S.FELL, 0)];
+  }
+
+  function checkInCard(now) {
+    const m = data.mornings[now] || {};
+    if (m.rested && m.fell != null) {
+      if (ui.checkedIn !== now) return null; // answered earlier: it shows under last night instead
+      return h('section', { class: 'card', role: 'status' }, h('h2', {}, 'Saved'), h('p', {}, saidLine(now)),
+        h('button', { class: 'link', onclick: () => checkInSheet(now) }, 'Change'));
+    }
+    return h('section', { class: 'card' }, h('h2', {}, new Date().getHours() < 12 ? 'Good morning' : 'How was last night?'),
+      h('p', { class: 'muted' }, "Answer before you look at the numbers. A rough guess is fine."),
+      checkInFields(now, () => {
+        const done = data.mornings[now] || {};
+        if (done.rested && done.fell != null) { ui.checkedIn = now; render(); scrollTo(0, 0); }
+      }));
+  }
+
+  const checkInSheet = (date) => openSheet('Change your answers', checkInFields(date, render));
+
+  function feelingCard(now, dates) {
+    const f = S.feeling(data.mornings, data.nights, now, 90);
+    if (!f.rested && !f.fell) return h('section', { class: 'card' }, h('h2', {}, 'How rested you felt'), h('p', { class: 'muted' }, 'Answer the two morning questions on Today and they show up here.'));
+    const values = dates.map((d) => (data.mornings[d] && data.mornings[d].rested) || null);
+    const facts = [];
+    if (f.fell) facts.push(h('p', {}, 'Took over 30 minutes to fall asleep on ', h('b', {}, `${f.slow} of ${f.fell}`), ' nights.'));
+    if (f.good.quality != null && f.bad.quality != null) {
+      facts.push(h('p', {}, `When you felt rested or great, quality averaged ${Math.round(f.good.quality)}. When you felt tired or exhausted, ${Math.round(f.bad.quality)}.`));
+    }
+    return h('section', { class: 'card' }, h('h2', {}, 'How rested you felt'),
+      values.some((v) => v) ? series({ dates, values, kind: 'line', min: 1, max: 5, ticks: [1, 3, 5], tickText: String, label: 'How rested you felt by night, from 1 to 5',
+        describe: (i) => `${shortDay(dates[i])}: ${values[i] ? S.RESTED[values[i] - 1] : 'no answer'}`, resting: '1 is exhausted, 5 is great' }) : null,
+      facts, h('p', { class: 'muted' }, 'Counts are from the last 90 nights.'));
   }
 
   function sleeplessCard(now) {
@@ -477,12 +565,13 @@
   }
 
   function impactCard(now) {
-    const list = S.impact(data.tags, data.nights, data.cant, now);
+    const list = S.impact(data.tags, data.nights, data.cant, now, data.mornings);
     return h('section', { class: 'card' }, h('h2', {}, 'What affects your sleep'),
       list.length ? h('div', { class: 'findings' }, list.map(({ tag, on, off, enough }) => {
         const facts = [];
         if (enough) {
           if (on.quality != null && off.quality != null) facts.push(`Quality ${Math.round(on.quality)}, against ${Math.round(off.quality)} on other nights.`);
+          if (on.rested != null && off.rested != null) facts.push(`Rested ${on.rested.toFixed(1)} of 5, against ${off.rested.toFixed(1)}.`);
           facts.push(`Slept ${dur(on.slept)}, against ${dur(off.slept)}.`);
           if (on.hr != null && off.hr != null) facts.push(`Heart rate ${Math.round(on.hr)}, against ${Math.round(off.hr)}.`);
           if (on.sleepless) facts.push(`Couldn't sleep on ${on.sleepless} of ${on.nights}, against ${off.sleepless} of ${off.nights}.`);
@@ -504,7 +593,7 @@
     return p.value < 5 ? 'On time' : `${dur(p.value)} off`;
   }
 
-  function nightBody(date) {
+  function nightBody(date, said) {
     const night = data.nights[date];
     const m = S.metrics(date, night);
     const q = S.quality(date, data.nights);
@@ -516,6 +605,7 @@
         h('div', {}, h('span', { class: 'muted' }, 'Slept'), h('b', {}, dur(m.total))),
         h('div', {}, h('span', { class: 'muted' }, 'Fell asleep'), h('b', {}, clock(m.bed))),
         h('div', {}, h('span', { class: 'muted' }, 'Woke up'), h('b', {}, clock(m.wake)))),
+      said && data.mornings[date] ? h('p', {}, saidLine(date)) : null,
       m.naps ? h('p', { class: 'muted' }, `Includes ${dur(m.naps)} of naps.`) : null,
       m.staged ? stages(m) : null,
       night.v && night.v.hr && night.v.hr.line ? heartLine(m, night.v.hr.line) : null,
@@ -548,6 +638,8 @@
     if (!last) return empty();
     const out = [];
     if (isNight()) out.push(cantCard());
+    const hour = new Date().getHours();
+    if (hour >= 4 && hour < 20) out.push(checkInCard(now));
     if (last !== now) {
       out.push(h('section', { class: 'card' },
         h('h2', {}, "Last night isn't in yet"),
@@ -591,7 +683,7 @@
 
     out.push(h('section', { class: 'card' },
       h('div', { class: 'row' }, h('h2', {}, last === now ? 'Last night' : shortDay(last)), h('button', { class: 'link', onclick: () => nightSheet(last) }, 'Fix')),
-      nightBody(last)));
+      nightBody(last, true)));
     out.push(tagCard(now));
     if (!isNight()) out.push(cantCard());
     return out;
@@ -643,6 +735,7 @@
         series({ dates, values: slept, kind: 'bar', max: sleepMax, ticks: every(sleepMax, 120), tickText: hours, ref: { value: data.need, name: `Need ${dur(data.need)}` }, label: 'Hours slept by night', describe: say(slept, dur), resting: avgS == null ? 'No nights' : `Average ${dur(avgS)}` })),
       h('section', { class: 'card' }, h('h2', {}, 'Sleep quality'),
         series({ dates, values: scores, kind: 'line', max: 100, ticks: [0, 50, 100], tickText: String, label: 'Sleep quality by night', describe: say(scores, (v) => `${v} of 100`), resting: avgQ == null ? 'No scored nights' : `Average ${Math.round(avgQ)} of 100` })),
+      feelingCard(now, dates),
       impactCard(now),
       sleeplessCard(now),
       h('section', { class: 'card' },
@@ -689,6 +782,7 @@
       h('section', { class: 'card' }, h('h2', {}, 'How the numbers work'),
         h('p', {}, h('b', {}, 'Debt'), ' adds up how far each of your last 14 nights fell short of your need. Last night counts in full and each older night counts 12% less than the next. Extra sleep and naps pay it back. Nights without data are treated like your average night.'),
         h('p', {}, h('b', {}, 'Quality'), ' is out of 100: staying asleep 25, deep sleep 20, REM 20, usual timing 20, long wake-ups 15. With body signals, a sixth part worth 20 compares heart rate, HRV and breathing with your own usual, and the total is scaled back to 100. Full marks take 1h deep, 1h 30m REM, 95% asleep, no wake-ups over 5 minutes, and timing within 30 minutes of usual.'),
+        h('p', {}, h('b', {}, 'Your morning answers'), ' never change the score. They sit next to it, because a watch often counts lying still as sleep.'),
         h('p', {}, h('b', {}, 'Wrist temperature'), ' never changes the score. Room heat, illness, alcohol and the menstrual cycle all move it.'),
         h('p', { class: 'muted' }, 'Quality is this app\'s own formula, not a medical score. A watch estimates sleep stages, so trust the trend more than one night.')),
       data.myTags.length ? h('section', { class: 'card' }, h('h2', {}, 'Your own tags'),
@@ -873,6 +967,7 @@
     openSheet(day(date, { weekday: 'long', day: 'numeric', month: 'long' }),
       nightBody(date),
       night.source ? h('p', { class: 'muted' }, night.manual ? night.source : `Recorded by ${night.source}.`) : null,
+      checkInFields(date, render),
       h('h3', {}, 'What affected it?'),
       tagChips(date, render),
       (S.tapsByNight(data.cant)[date] || []).map((t) => h('div', { class: 'row' }, h('p', {}, `Couldn't sleep at ${clock(t)}.`),

@@ -22,6 +22,7 @@ One line per Health sample, copied to the clipboard:
     2026-12-27T00:40:00-06:00|2026-12-27T00:40:00-06:00|52|Apple Watch|Heart Rate
 
 Dates are ISO 8601 with the time. The type is only needed for numbers, so the original four-part shortcut keeps working. If the phone names a stage or type in a way the app doesn't know, the app asks once what it means.
+
 ## The numbers
 
 - **Debt**: shortfall against your sleep need over 14 nights. Last night counts in full and each older night counts 12% less than the one after it. Extra sleep and naps pay it back. Missing nights are treated like an average night. The 14 nights and the 5-hour target match what RISE describes; the 12% is this app's own choice, so the two apps won't show identical numbers.
@@ -29,14 +30,15 @@ Dates are ISO 8601 with the time. The type is only needed for numbers, so the or
 - **Body signals**: heart rate, HRV, breathing rate and wrist temperature while asleep, each compared with your own last 28 nights (at least 7 needed). The first three add a part worth 20 to quality, which is then scaled back to 100. Temperature never affects the score, because room heat, illness, alcohol and the menstrual cycle all move it.
 - **What moves together**: rank correlation of each signal with sleep length, deep, REM and time awake over 90 nights (at least 21 needed). Sixteen pairs are tested at once, so only strong links are shown.
 - **Tags**: nights with a tag against your other nights from the last 90, with at least 4 on each side.
-- **Can't sleep**: taps from 18:00 onwards count for the night ending the next day. Several taps in a night count once.
+- **Can't sleep**: taps from 18:00 onwards count for the night ending the next day. Several taps in a night count once. The button also opens a dim screen with the usual clinic advice for lying awake, and shows no times or scores.
+- **Morning check-in**: how rested you feel (1 to 5) and how long you took to fall asleep. It never changes the quality score. History counts nights that took over 30 minutes.
 - **Sleep need**: starts at 8h. After 28 nights the app suggests the average of your longest quarter of nights.
 
 These live at the top of, and in `quality()` and `suggestNeed()` in, `app/core.js`.
 
 ## Files
 
-- `app/core.js` sleep maths, `app/vitals.js` body signals, `app/journal.js` tags and can't-sleep log, `app/history.js` Health export reader, `app/ui.js` screens, `app/mascot.js` the raccoon, `app/demo.js` sample data
+- `app/core.js` sleep maths, `app/vitals.js` body signals, `app/journal.js` tags, can't-sleep log and morning check-in, `app/history.js` Health export reader, `app/ui.js` screens, `app/mascot.js` the raccoon, `app/demo.js` sample data
 - `dev/serve.ps1` runs it on this PC at http://localhost:8123/app/ (add `?demo=1` for sample data)
 - `dev/tests.html` runs the tests in the browser, `dev/mascot.html` shows every raccoon pose
 
