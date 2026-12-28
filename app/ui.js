@@ -807,12 +807,23 @@
   }
   sheet.addEventListener('click', (e) => { if (e.target === sheet) sheet.close(); });
 
+  // Shortcuts can copy several pieces at once. readText may return only the first, so read them all.
+  async function clipboardText() {
+    const board = navigator.clipboard;
+    if (board.read) {
+      const parts = [];
+      for (const item of await board.read()) if (item.types.includes('text/plain')) parts.push(await (await item.getType('text/plain')).text());
+      if (parts.length) return parts.join('\n');
+    }
+    return board.readText();
+  }
+
   function importSheet() {
     const message = h('div', { role: 'status' });
     const box = h('textarea', { 'aria-label': 'Exported text', placeholder: 'Paste the exported text here' });
     const fromClipboard = async () => {
       let text;
-      try { text = await navigator.clipboard.readText(); } catch {
+      try { text = await clipboardText(); } catch {
         message.replaceChildren(h('p', { class: 'note' }, "The clipboard wasn't available. Tap Import again and choose Paste, or paste the text below."));
         return;
       }
@@ -855,7 +866,7 @@
     if (Object.keys(p.unknown).length || Object.keys(p.unknownTypes).length) { askNames(p, text, message); return; }
     const lists = listNotes(p.lists);
     if (!p.samples.length && !readings(p.vitals)) {
-      say(p.badDates ? 'The dates came through in the wrong format. In the shortcut, set every date to ISO 8601 and turn on the time.'
+      say(p.odd && p.odd.why !== 'line' ? `${count(p.badDates + p.badLines, 'line')} couldn't be read. ${oddNote(p.odd)}`
         : p.untyped ? 'Numbers came through without saying what they are. In the shortcut, add Type as the fifth item in Text.'
           : lists.length ? lists
             : "That doesn't look like a sleep export. Run the Sleep Export shortcut, then import straight away.");
@@ -870,15 +881,26 @@
       `Entries read: ${found.filter(([n]) => n).map(([n, what]) => `${n} ${what}`).join(', ')}.`,
       lists,
       p.untyped ? `${count(p.untyped, 'number')} came through without saying what they are. Add Type as the fifth item in Text.` : null,
-      skipped ? `${count(skipped, 'line')} couldn't be read.` : null,
+      skipped ? `${count(skipped, 'line')} couldn't be read. ${oddNote(p.odd)}` : null,
       done.nights[today()] || data.nights[today()] ? null : missingNight(p));
+  }
+
+  function oddNote({ why, line }) {
+    const fix = {
+      date: 'Its dates need fixing: in the shortcut, set every date to ISO 8601 and turn on the time.',
+      order: "It doesn't end after it starts. In the shortcut, check that the end uses End Date, not Start Date.",
+      value: "Its number doesn't fit that signal.",
+      line: '',
+    }[why];
+    return `The first one is \u201c${line.length > 120 ? line.slice(0, 120) + '\u2026' : line}\u201d. ${fix}`.trim();
   }
 
   function missingNight(p) {
     const { kind, latest } = S.whyNoNight(p, today());
     const last = latest ? ` The latest sleep in it ends ${new Date(latest).toLocaleDateString('en', { weekday: 'long', day: 'numeric', month: 'long' })} at ${clock(latest)}.` : '';
     return {
-      nosleep: "There's no sleep in this text, only body signals, so it can't add a night.",
+      nosleep: p.odd || p.lists.some((l) => l.problem) ? "No sleep could be read, so there's no night to add. The lines above say what to fix."
+        : 'Only body signals reached the app, no sleep. If you can see sleep in the copied text, open Paste by hand instead and paste it there.',
       short: 'Last night has less than 10 minutes asleep in it, so it was left out. Your watch may still be syncing.',
       inbed: `Today's sleep only says In Bed or Awake, with no time asleep, so there's no night to add yet.${last} Your watch may still be syncing.`,
       signals: `Today's date is only on body signals like heart rate. The sleep for last night isn't in the text.${last} Open Health, then Sleep, to see if it's there, and run the shortcut again.`,
@@ -888,11 +910,13 @@
 
   // What went wrong with any list in the text, in words that say what to fix.
   function listNotes(lists) {
+    const untitled = lists.filter((l) => l.problem === 'untitled').length;
     const same = lists.filter((l) => l.problem === 'same').map((l) => l.name);
     return [
       ...lists.filter((l) => !l.problem && !l.n).map((l) => `No ${l.name} came through. If you have some in Health, check its dates and that Shortcuts may read it.`),
       ...lists.filter((l) => l.problem === 'uneven').map((l) => `${l.name} was left out because its lists don't match: ${l.n} start dates and ${l.values} values. In its Text, check the detail picked under each # heading.`),
       ...lists.filter((l) => l.problem === 'wrong').map((l) => `${l.name} was left out because its values are plain numbers. In its Text, pick the Health Samples from the ${l.name} search.`),
+      untitled ? 'A list came without a title, so it was left out. Its Text should start with a line like #Heart Rate.' : null,
       same.length ? `${same.join(' and ')} hold the same readings, so they were left out. In each Text, pick the Health Samples from the search right above it.` : null,
     ].filter(Boolean).map((t) => h('p', {}, t));
   }

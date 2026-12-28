@@ -65,25 +65,27 @@
   // Lists, much faster to make on the phone because nothing is handled one by one:
   //   #Heart Rate, then #Start and every start time, then #Value and every value.
   //   Sleep has #End and #Source as well.
-  const COLUMN = /^(start|end|value|source)\b/;
+  const COLUMN = /^(start|end|value|source)(?:\s*date)?\s*:?\s*(.*)$/i;
   const isSleep = (name) => /sleep|sueno/.test(tidyLabel(name));
 
   function parse(text, custom, types) {
     const S = root.Sleep;
-    const out = { samples: [], vitals: S.newBags(), unknown: {}, unknownTypes: {}, untyped: 0, badDates: 0, badLines: 0, lists: [] };
+    const out = { samples: [], vitals: S.newBags(), unknown: {}, unknownTypes: {}, untyped: 0, badDates: 0, badLines: 0, lists: [], odd: null };
+    // Keeps the first line that couldn't be read, so the app can show it.
+    const odd = (why, line) => { out.odd = out.odd || { why, line }; };
     const take = (from, to, value, source, type) => {
       const start = parseDate(from);
       const end = parseDate(to);
-      if (Number.isNaN(start) || Number.isNaN(end)) { out.badDates++; return; }
+      if (Number.isNaN(start) || Number.isNaN(end)) { out.badDates++; odd('date', [from, to, value].join(' | ')); return; }
       const number = /^\d+(?:[.,]\d+)?/.exec(value);
       if (number && !(LOOKUP[value] && (!type || isSleep(type)))) {
         if (!type) { out.untyped++; return; }
         const kind = S.kindOf(type, types);
         if (!kind) out.unknownTypes[tidyLabel(type)] = true;
-        else if (kind !== 'x' && !S.addReading(out.vitals, kind, start, end, parseFloat(number[0].replace(',', '.')))) out.badLines++;
+        else if (kind !== 'x' && !S.addReading(out.vitals, kind, start, end, parseFloat(number[0].replace(',', '.')))) { out.badLines++; odd('value', [from, value, type].join(' | ')); }
         return;
       }
-      if (end <= start || end - start > 24 * 60 * MIN) { out.badLines++; return; }
+      if (end <= start || end - start > 24 * 60 * MIN) { out.badLines++; odd('order', [from, to, value].join(' | ')); return; }
       const stage = stageOf(value, custom);
       if (!stage) {
         const t = tidyLabel(value);
@@ -101,16 +103,23 @@
       if (!line) continue;
       if (line[0] === '#') {
         const title = line.slice(1).trim();
-        const known = block && COLUMN.exec(tidyLabel(title));
-        if (known) column = block.cols[known[1]];
-        else { block = { name: title, cols: { start: [], end: [], value: [], source: [] } }; blocks.push(block); column = null; }
+        const open = (name) => { block = { name, cols: { start: [], end: [], value: [], source: [] } }; blocks.push(block); column = null; };
+        const known = COLUMN.exec(title);
+        if (!known) { open(title); continue; }
+        const which = known[1].toLowerCase();
+        // A second #Start means the next signal's title was left out.
+        if (!block || (which === 'start' && block.cols.start.length)) open('');
+        column = block.cols[which];
+        if (known[2]) column.push(known[2]); // the first entry can sit on the heading's own line
         continue;
       }
       const parts = line.split('|').map((p) => p.trim());
       if (parts.length >= 3 && (!column || !Number.isNaN(parseDate(parts[0])))) take(parts[0], parts[1], parts[2], parts[3] || '', parts[4] || '');
       else if (column) column.push(line);
-      else out.badLines++;
+      else { out.badLines++; odd('line', line); }
     }
+    // Only sleep has end times, so an untitled list with them must be sleep.
+    for (const b of blocks) if (!b.name && b.cols.end.length) b.name = 'Sleep';
 
     // Lists are matched up by position, so one missing entry would shift every reading after it.
     // Anything that doesn't line up is reported and left out, never guessed.
@@ -122,7 +131,7 @@
       const sleep = isSleep(b.name);
       const fits = value.length === n && (end.length === n || (!sleep && !end.length)) && (source.length === n || source.length <= 1);
       const twin = n > 0 && prints.some((p, j) => j !== i && p === prints[i]);
-      const problem = !fits ? 'uneven' : twin ? 'same' : sleep && value.some((v) => /^\d/.test(v) && !LOOKUP[v]) ? 'wrong' : null;
+      const problem = !b.name ? 'untitled' : !fits ? 'uneven' : twin ? 'same' : sleep && value.some((v) => /^\d/.test(v) && !LOOKUP[v]) ? 'wrong' : null;
       out.lists.push({ name: b.name, n, values: value.length, problem });
       if (problem) return;
       for (let k = 0; k < n; k++) take(start[k], end.length ? end[k] : start[k], value[k], source[source.length === 1 ? 0 : k] || '', b.name);

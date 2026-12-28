@@ -372,6 +372,23 @@ test("today's date in an import without a night for today is explained", () => {
   eq(S.whyNoNight(S.parse(before), '2026-03-05').latest, new Date(2026, 2, 4, 7).getTime());
 });
 
+test('lists: data on the heading line, a missing title, and lines worth showing', () => {
+  const t = (h) => `2026-03-04T0${h}:00:00`;
+  const sleep = (sep, title, ends) => `${title}#Start${sep}${t(1)}\n${t(2)}\n#End${sep}${ends.join('\n')}\n#Value${sep}Core\nREM\n#Source${sep}W\nW\n`;
+  const hr = `#Heart Rate\n#Start\n${t(1)}\n#Value\n52\n`;
+  const right = [t(2), t(3)];
+  for (const [name, text] of Object.entries({
+    plain: sleep('\n', '#Sleep\n', right) + hr, joined: sleep('', '#Sleep\n', right) + hr, spaced: hr + sleep(' ', '#Sleep\n', right),
+    untitled: sleep('\n', '', right) + hr, untitledAfter: hr + sleep('\n', '', right), dates: sleep('\n', '#Sleep\n', right).replace('#Start', '#Start Date').replace('#End', '#End Date:') + hr,
+  })) {
+    const p = S.parse(text);
+    eq([p.samples.map((x) => [x.stage, x.source]), p.vitals.hr.n, p.badLines, p.badDates, p.lists.map((l) => l.problem)], [[['c', 'W'], ['r', 'W']], 1, 0, 0, [null, null]], name);
+  }
+  eq(S.parse(sleep('\n', '#Sleep\n', [t(1), t(2)]) + hr).odd, { why: 'order', line: `${t(1)} | ${t(1)} | Core` });
+  eq(S.parse(`#Start\n${t(1)}\n#Value\n52`).lists[0].problem, 'untitled');
+  eq(S.parse('4 Mar|4 Mar|Core|W').odd.why, 'date');
+});
+
 const failed = results.filter((r) => !r[0]).length;
 document.getElementById('summary').textContent = failed ? `${failed} of ${results.length} failed` : `All ${results.length} passed`;
 for (const [ok, name] of results) {
