@@ -5,8 +5,8 @@ Sleep data is stored only on the phone; the app has no server and sends nothing 
 
 ## Getting it on the phone
 
-1. Put the contents of `app/` on any https web host (GitHub Pages works). It contains code only, no sleep data.
-2. Open the address in Safari, tap Share, then Add to Home Screen.
+1. The app is at https://mafergglez.github.io/sleep-tracker/. Every push to `main` publishes the `app/` folder there. It contains code only, no sleep data.
+2. Open that address in Safari, tap Share, then Add to Home Screen.
 3. Always open it from the Home Screen icon. Safari and the icon keep separate data.
 4. In the app, tap **Set up the shortcut** and follow the steps once.
 5. Optional: **Upload past history** reads older nights from the zip made by Health's Export All Health Data.
