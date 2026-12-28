@@ -59,9 +59,11 @@
     return Date.UTC(+y, mo - 1, +d, +h, +mi, +s) - offset * MIN;
   }
 
-  // Each line: start | end | stage | source
-  function parse(text, custom) {
-    const out = { samples: [], unknown: {}, badDates: 0, badLines: 0 };
+  // Each line: start | end | stage or number | source | type
+  // The type is only needed for numbers (heart rate and so on), so older shortcuts still work.
+  function parse(text, custom, types) {
+    const S = root.Sleep;
+    const out = { samples: [], vitals: S.newBags(), unknown: {}, unknownTypes: {}, untyped: 0, badDates: 0, badLines: 0 };
     for (const raw of String(text).split(/\r?\n/)) {
       const line = raw.trim();
       if (!line) continue;
@@ -70,6 +72,15 @@
       const start = parseDate(parts[0]);
       const end = parseDate(parts[1]);
       if (Number.isNaN(start) || Number.isNaN(end)) { out.badDates++; continue; }
+      const number = /^\d+(?:[.,]\d+)?/.exec(parts[2]);
+      const type = parts[4] || '';
+      if (number && !(LOOKUP[parts[2]] && (!type || /sleep|sueno/.test(tidyLabel(type))))) {
+        if (!type) { out.untyped++; continue; }
+        const kind = S.kindOf(type, types);
+        if (!kind) out.unknownTypes[tidyLabel(type)] = true;
+        else if (kind !== 'x' && !S.addReading(out.vitals, kind, start, end, parseFloat(number[0].replace(',', '.')))) out.badLines++;
+        continue;
+      }
       if (end <= start || end - start > 24 * 60 * MIN) { out.badLines++; continue; }
       const stage = stageOf(parts[2], custom);
       if (!stage) {
@@ -176,8 +187,9 @@
       // The oldest night in an export is often cut in half by the "last 30 days" filter.
       if ((i === 0 || fillOnly) && totalAsleep(old) >= totalAsleep(incoming[date])) return;
       const next = { ...incoming[date] };
+      if (JSON.stringify(next.sessions) !== JSON.stringify(old.sessions)) updated++;
       if (old.skip) next.skip = true;
-      if (JSON.stringify(next) !== JSON.stringify(old)) updated++;
+      if (old.v) next.v = old.v;
       nights[date] = next;
     });
     return { nights, added, updated };
@@ -252,9 +264,12 @@
       const off = Math.abs(m.middle - median(earlier));
       parts.push({ id: 'timing', name: 'Usual timing', weight: 20, value: off, unit: 'off', got: ramp(off, 150, 30) });
     }
+    const partial = parts.reduce((n, p) => n + p.weight, 0) < 100;
+    const body = root.Sleep.bodyPart(date, nights);
+    if (body) parts.push(body);
     const weight = parts.reduce((n, p) => n + p.weight, 0);
     const score = Math.round((parts.reduce((n, p) => n + p.weight * p.got, 0) / weight) * 100);
-    return { score, parts, metrics: m, partial: weight < 100 };
+    return { score, parts, metrics: m, partial };
   }
 
   // ---------- debt ----------

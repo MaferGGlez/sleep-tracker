@@ -3,7 +3,15 @@
 (function (root) {
   'use strict';
   const S = root.Sleep;
-  const NEEDLE = 'HKCategoryTypeIdentifierSleepAnalysis';
+  const OPEN = '<Record type="';
+  const SLEEP = 'HKCategoryTypeIdentifierSleepAnalysis';
+  const WANTED = {
+    [SLEEP]: 'sleep',
+    HKQuantityTypeIdentifierHeartRate: 'hr',
+    HKQuantityTypeIdentifierHeartRateVariabilitySDNN: 'hrv',
+    HKQuantityTypeIdentifierRespiratoryRate: 'rr',
+    HKQuantityTypeIdentifierAppleSleepingWristTemperature: 'temp',
+  };
   const STAGES = { InBed: 'b', Asleep: 's', AsleepUnspecified: 's', AsleepCore: 'c', AsleepDeep: 'd', AsleepREM: 'r', Awake: 'a' };
 
   const problem = (message) => Object.assign(new Error(message), { friendly: true });
@@ -11,9 +19,19 @@
   const unescape = (t) => t.replace(/&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos));/gi, (_, dec, hex, name) =>
     name ? { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[name.toLowerCase()] : String.fromCodePoint(Math.min(0x10ffff, dec ? +dec : parseInt(hex, 16))));
 
-  // Feed it text in pieces of any size; it collects the sleep records.
+  // "2026-12-27 07:03:00 -0600" without a regular expression; there can be a million of these.
+  function quickDate(t, i) {
+    const d = (k) => t.charCodeAt(i + k) - 48;
+    const two = (k) => d(k) * 10 + d(k + 1);
+    const sign = t.charCodeAt(i + 20);
+    if (t.charCodeAt(i + 25) !== 34 || (sign !== 43 && sign !== 45)) return S.parseDate(t.slice(i, t.indexOf('"', i)));
+    const offset = (two(21) * 60 + two(23)) * (sign === 45 ? -1 : 1);
+    return Date.UTC(two(0) * 100 + two(2), two(5) - 1, two(8), two(11), two(14), two(17)) - offset * 60000;
+  }
+
+  // Feed it text in pieces of any size; it collects sleep and body signal records.
   function scanner() {
-    const out = { samples: [], unknown: {}, bad: 0 };
+    const out = { samples: [], vitals: S.newBags(), unknown: {}, bad: 0 };
     let buf = '';
     // Where the tag starting at `from` ends, skipping any > inside quotes. -1 if it isn't all here yet.
     function tagEnd(from) {
@@ -28,12 +46,20 @@
     function take(tag) {
       const at = {};
       for (const m of tag.matchAll(/([A-Za-z]+)="([^"]*)"/g)) at[m[1]] = m[2];
-      if (at.type !== NEEDLE) return;
       const stage = STAGES[(at.value || '').replace('HKCategoryValueSleepAnalysis', '')];
       const start = S.parseDate(at.startDate || '');
       const end = S.parseDate(at.endDate || '');
       if (!stage || !(end > start) || end - start > 864e5) { out.bad++; return; }
       out.samples.push({ start, end, stage, source: unescape(at.sourceName || '') });
+    }
+    function takeNumber(kind, from, end) {
+      const find = (name) => { const i = buf.indexOf(name, from); return i < 0 || i > end ? -1 : i + name.length; };
+      const s = find(' startDate="');
+      const v = find(' value="');
+      if (s < 0 || v < 0) { out.bad++; return; }
+      const start = quickDate(buf, s);
+      const e = kind === 'hr' ? -1 : find(' endDate="');
+      if (!S.addReading(out.vitals, kind, start, e < 0 ? start : quickDate(buf, e), parseFloat(buf.slice(v, v + 12)))) out.bad++;
     }
     return {
       out,
@@ -41,23 +67,21 @@
         buf += text;
         let pos = 0;
         for (;;) {
-          const hit = buf.indexOf(NEEDLE, pos);
-          if (hit < 0) break;
-          const open = buf.lastIndexOf('<Record', hit);
-          if (open < pos) { pos = hit + NEEDLE.length; continue; }
-          const end = tagEnd(open);
+          const open = buf.indexOf(OPEN, pos);
+          if (open < 0) { buf = buf.slice(Math.max(pos, buf.length - OPEN.length)); return; }
+          const typeEnd = buf.indexOf('"', open + OPEN.length);
+          if (typeEnd < 0) { buf = buf.slice(open); return; }
+          const kind = WANTED[buf.slice(open + OPEN.length, typeEnd)];
+          pos = typeEnd + 1;
+          if (!kind) continue;
+          const end = tagEnd(pos);
           if (end < 0) { buf = buf.slice(open); return; }
-          take(buf.slice(open, end + 1));
+          if (kind === 'sleep') take(buf.slice(open, end + 1)); else takeNumber(kind, pos, end);
           pos = end + 1;
         }
-        // Keep only what could be the start of an unfinished record.
-        const open = buf.lastIndexOf('<Record');
-        if (open >= pos && tagEnd(open) < 0) buf = buf.slice(open);
-        else buf = buf.slice(Math.max(pos, buf.length - NEEDLE.length));
       },
     };
   }
-
   // Finds the main XML inside the zip. Its name depends on the phone's language, so take the biggest.
   async function findXml(file) {
     const tailStart = Math.max(0, file.size - 66000);
@@ -105,7 +129,7 @@
     return { blob: file.slice(from, from + best.packed), method: best.method };
   }
 
-  async function read(file, labels, progress) {
+  async function read(file, labels, types, progress) {
     const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
     const zipped = head[0] === 0x50 && head[1] === 0x4b;
     let blob = file;
@@ -118,9 +142,9 @@
       const start = await file.slice(0, 2000).text();
       if (!/<\?xml|<HealthData|<!DOCTYPE/i.test(start)) {
         if (file.size > 5e7) throw problem("This isn't a Health export.");
-        const p = S.parse(await file.text(), labels);
-        if (!p.samples.length && !Object.keys(p.unknown).length) throw problem("This isn't a Health export. Pick the zip the Health app saved.");
-        return { samples: p.samples, unknown: p.unknown, bad: p.badDates + p.badLines };
+        const p = S.parse(await file.text(), labels, types);
+        if (!p.samples.length && !Object.keys({ ...p.unknown, ...p.unknownTypes }).length) throw problem("This isn't a Health export. Pick the zip the Health app saved.");
+        return { samples: p.samples, vitals: p.vitals, unknown: { ...p.unknown, ...p.unknownTypes }, bad: p.badDates + p.badLines };
       }
     }
 

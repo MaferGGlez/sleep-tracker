@@ -149,7 +149,7 @@ test('sample export runs through the whole pipeline', () => {
 const record = (start, end, value, source = 'Sam&#8217;s Watch') =>
   ` <Record type="HKCategoryTypeIdentifierSleepAnalysis" sourceName="${source}" sourceVersion="9.1" device="<<HKDevice: 0x1>, name:Apple Watch>" creationDate="${end}" startDate="${start}" endDate="${end}" value="HKCategoryValueSleepAnalysis${value}"/>\n`;
 const healthXml = '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE HealthData []>\n<HealthData locale="es_MX">\n' +
-  ' <Record type="HKQuantityTypeIdentifierHeartRate" sourceName="W" value="60"/>\n' +
+  ' <Record type="HKQuantityTypeIdentifierBodyMass" sourceName="W" value="60"/>\n' +
   record('2024-03-03 23:00:00 -0600', '2024-03-04 03:00:00 -0600', 'AsleepCore') +
   record('2024-03-04 03:00:00 -0600', '2024-03-04 04:00:00 -0600', 'AsleepDeep') +
   ' <Record type="HKQuantityTypeIdentifierStepCount" sourceName="W" value="9"/>\n' +
@@ -173,6 +173,122 @@ test('old history fills gaps without changing nights already here', () => {
   old['2026-03-19'] = S.manualNight(S.midnight('2026-03-19'), S.midnight('2026-03-19') + 500 * S.MIN, 0);
   const m = S.mergeNights(have, old, true);
   eq(['2026-03-17', '2026-03-18', '2026-03-19', '2026-03-20'].map((k) => S.totalAsleep(m.nights[k])), [300, 300, 500, 480]);
+});
+
+// A watch night: deep, core, awake, REM, core. Optional body signals per minute offset.
+const staged = (key, deep = 60) => ({ source: 'W', sessions: [{ start: S.midnight(key), segs: [[deep, 'd'], [180, 'c'], [10, 'a'], [90, 'r'], [120, 'c']] }] });
+function bagsFrom(list) {
+  const b = S.newBags();
+  for (const [kind, t, v] of list) S.addReading(b, kind, t, t, v);
+  return b;
+}
+const withSignals = (last, n, f) => {
+  const out = {};
+  for (let i = 0; i < n; i++) { const k = S.addDays(last, -i); const x = f(i); out[k] = staged(k, x.deep || 60); out[k].v = x.v; }
+  return out;
+};
+
+test('type names in English and Spanish; resting heart rate is not sleeping heart rate', () => {
+  eq(['Heart Rate', 'Heart Rate Variability', 'Respiratory Rate', 'Wrist Temperature', 'Apple Sleeping Wrist Temperature'].map((x) => S.kindOf(x)), ['hr', 'hrv', 'rr', 'temp', 'temp']);
+  eq(['Frecuencia card\u00edaca', 'Variabilidad de la frecuencia card\u00edaca', 'Frecuencia respiratoria', 'Temperatura de la mu\u00f1eca'].map((x) => S.kindOf(x)), ['hr', 'hrv', 'rr', 'temp']);
+  eq([S.kindOf('Resting Heart Rate'), S.kindOf('Puls'), S.kindOf('Puls', { puls: 'hr' })], [null, null, 'hr']);
+});
+test('shortcut lines with numbers, units, decimal commas and no type', () => {
+  const at = '2026-03-04T01:00:00|2026-03-04T01:00:00|';
+  const p = S.parse([at + '52|W|Heart Rate', at + '52,5 ms|W|Heart Rate Variability', at + '96.1|W|Wrist Temperature', at + '61|W', at + '9|W|Puls', at + '900|W|Heart Rate',
+    '2026-03-04T01:00:00|2026-03-04T02:00:00|Core|W|Sleep', '2026-03-04T02:00:00|2026-03-04T03:00:00|5|W|Sleep'].join('\n'));
+  eq([p.vitals.hr.n, p.vitals.hr.v[0], p.vitals.hrv.v[0], p.untyped, p.unknownTypes, p.badLines], [1, 52, 52.5, 1, { puls: true }, 1]);
+  near(p.vitals.temp.v[0], 35.6, 0.05, 'Fahrenheit');
+  eq(p.samples.map((x) => x.stage), ['c', 'r']);
+});
+test('readings land in the right night and stage; daytime ones are ignored', () => {
+  const k = '2026-03-04';
+  const m0 = S.midnight(k);
+  const min = (x) => m0 + x * S.MIN;
+  const bags = bagsFrom([['hr', min(5), 48], ['hr', min(15), 50], ['hr', min(100), 54], ['hr', min(245), 70], ['hr', min(300), 58], ['hr', min(800), 120], ['hrv', min(20), 60], ['temp', min(-60), 35.5]]);
+  const r = S.applyVitals({ [k]: staged(k) }, bags, k);
+  const v = r.nights[k].v;
+  eq([r.changed, v.hr.m, v.hr.n, v.hr.lo], [1, 56, 5, 48]);
+  eq(v.hr.st, { d: [49, 2], c: [54, 1], a: [70, 1], r: [58, 1] });
+  eq([v.hr.line.length, v.hr.line[0], v.hr.line[2]], [46, 48, null]);
+  eq([v.hrv.m, v.temp.m, v.rr], [60, 35.5, undefined]);
+  eq(S.applyVitals(r.nights, bags, k).changed, 0, 'again');
+});
+test('a later, shorter import never thins out readings, and re-importing sleep keeps them', () => {
+  const k = '2026-03-04';
+  const full = bagsFrom(Array.from({ length: 40 }, (_, i) => ['hr', S.midnight(k) + i * 10 * S.MIN, 50]));
+  const few = bagsFrom(Array.from({ length: 6 }, (_, i) => ['hr', S.midnight(k) + i * 10 * S.MIN, 90]));
+  const a = S.applyVitals({ [k]: staged(k) }, full, k).nights;
+  eq(S.applyVitals(a, few, k).nights[k].v.hr.m, 50);
+  const again = S.mergeNights(a, { '2026-03-03': staged('2026-03-03'), [k]: staged(k) });
+  eq([again.nights[k].v.hr.m, again.updated, again.added], [50, 0, 1]);
+});
+test('usual range needs 7 nights and flags a jump', () => {
+  const f = (i) => ({ v: { hr: { m: i === 0 ? 63 : 52 + (i % 3), n: 50 } } });
+  eq(S.usual('2026-03-20', withSignals('2026-03-20', 7, f), 'hr'), null);
+  const hr = S.signals('2026-03-20', withSignals('2026-03-20', 20, f))[0];
+  eq([hr.place, hr.base.mid], ['above', 53]);
+});
+test('body signals move the quality score, temperature does not', () => {
+  const make = (hr, temp) => withSignals('2026-03-20', 20, (i) => ({ v: { hr: { m: i ? 52 + (i % 3) : hr, n: 50 }, temp: { m: i ? 35.5 : temp, n: 1 } } }));
+  const score = (n) => S.quality('2026-03-20', n).score;
+  if (score(make(66, 35.5)) >= score(make(53, 35.5))) throw new Error('high heart rate cost nothing');
+  eq(score(make(53, 37.5)), score(make(53, 35.5)));
+  const bare = withSignals('2026-03-20', 20, () => ({}));
+  eq([S.quality('2026-03-20', bare).parts.length, S.quality('2026-03-20', bare).partial], [5, false]);
+});
+test('patterns: finds a real link, and stays quiet about noise', () => {
+  let seed = 5;
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  const n = withSignals('2026-03-20', 60, () => { const deep = 30 + Math.round(rnd() * 60); return { deep, v: { hr: { m: 60 - deep * 0.1 + rnd() * 2, n: 50 }, rr: { m: 14 + rnd(), n: 9 } } }; });
+  const pairs = S.patterns(n, '2026-03-20').pairs;
+  const get = (k, o) => pairs.find((p) => p.kind === k && p.outcome === o);
+  eq([get('hr', 'deep').clear, get('hr', 'deep').r < 0, get('hr', 'deep').high < get('hr', 'deep').low, get('rr', 'deep').clear, get('temp', 'deep').r], [true, true, true, false, null]);
+  eq(S.together([1, 2, 3, 4], [10, 20, 30, 40]), 1);
+  // Across many sets of pure noise, false links should be rare.
+  let wrong = 0;
+  for (let run = 0; run < 60; run++) {
+    const noise = withSignals('2026-03-20', 45, () => ({ deep: 30 + Math.round(rnd() * 60), v: { hr: { m: 50 + rnd() * 9, n: 50 } } }));
+    if (S.patterns(noise, '2026-03-20').pairs.some((p) => p.clear)) wrong++;
+  }
+  if (wrong > 5) throw new Error(`${wrong} of 60 noise sets gave a link`);
+});
+test('stage averages are weighted by readings', () => {
+  const n = withSignals('2026-03-20', 2, (i) => ({ v: { hr: { m: 50, n: 40, st: { d: i ? [40, 30] : [60, 10], a: [70, 1] } } } }));
+  const by = S.byStage(n, '2026-03-20', 30);
+  eq([by.hr.d, by.hr.a, by.hrv.d], [45, null, null]);
+});
+test("can't sleep: evening taps belong to tomorrow's night, several taps count once", () => {
+  const at = (k, h, m = 0) => S.midnight(k) + (h * 60 + m) * S.MIN;
+  eq([S.nightOfTap(at('2026-03-04', 23)), S.nightOfTap(at('2026-03-05', 1)), S.nightOfTap(at('2026-03-05', 17, 59))], ['2026-03-05', '2026-03-05', '2026-03-05']);
+  const by = S.tapsByNight([at('2026-03-04', 23), at('2026-03-05', 1), at('2026-03-12', 2)]);
+  eq([S.sleepless(by, '2026-03-12', 30), S.sleepless(by, '2026-03-12', 7)], [2, 1]);
+  eq(S.sleeplessWeeks(by, '2026-03-12', 2).map((w) => [w.from, w.nights]), [['2026-02-27', 1], ['2026-03-06', 1]]);
+});
+test('tags: compares tagged nights with the rest, once there are enough', () => {
+  const n = {};
+  const tags = {};
+  for (let i = 0; i < 30; i++) {
+    const k = S.addDays('2026-03-20', -i);
+    const drank = i % 5 === 0;
+    n[k] = S.manualNight(S.midnight(k), S.midnight(k) + (drank ? 300 : 480) * S.MIN, 0);
+    if (drank) tags[k] = ['Alcohol'];
+  }
+  tags['2026-03-19'] = ['Sick'];
+  const r = S.impact(tags, n, [S.midnight('2026-03-20') + 60 * S.MIN], '2026-03-20');
+  eq(r.map((x) => [x.tag, x.on.nights, x.enough]), [['Alcohol', 6, true], ['Sick', 1, false]]);
+  eq([r[0].on.slept, r[0].off.slept, r[0].on.sleepless, r[0].off.sleepless], [300, 480, 1, 0]);
+});
+test('health export: body signals are read however the file is chopped up', () => {
+  const rec = (type, v, unit) => ` <Record type="HKQuantityTypeIdentifier${type}" sourceName="W" unit="${unit}" creationDate="2024-03-04 08:00:00 -0600" startDate="2024-03-04 01:00:00 -0600" endDate="2024-03-04 01:00:00 -0600" value="${v}">\n  <MetadataEntry key="x" value="1"/>\n </Record>\n`;
+  const xml = healthXml.replace(' <Workout', rec('HeartRate', 51, 'count/min') + rec('RestingHeartRate', 60, 'count/min') + rec('HeartRateVariabilitySDNN', 48.25, 'ms') + rec('RespiratoryRate', 14.5, 'count/min') + rec('AppleSleepingWristTemperature', 35.75, 'degC') + ' <Workout');
+  for (const size of [1, 13, 500, 1e6]) {
+    const scan = window.HealthFile.scanner();
+    for (let i = 0; i < xml.length; i += size) scan.feed(xml.slice(i, i + size));
+    const v = scan.out.vitals;
+    eq([v.hr.n, v.hr.v[0], v.hrv.v[0], v.rr.v[0], v.temp.v[0], scan.out.samples.length], [1, 51, 48.25, 14.5, 35.75, 3], `pieces of ${size}`);
+    eq(v.hr.t[0], Date.UTC(2024, 2, 4, 7, 0));
+  }
 });
 
 const failed = results.filter((r) => !r[0]).length;

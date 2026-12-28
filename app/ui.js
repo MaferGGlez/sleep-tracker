@@ -6,7 +6,23 @@
   const SHORTCUT = 'Sleep Export';
 
   // ---------- saved data (this device only) ----------
-  const blank = () => ({ nights: {}, need: 480, labels: {}, lastImport: null });
+  const blank = () => ({ nights: {}, need: 480, labels: {}, types: {}, tags: {}, myTags: [], cant: [], lastImport: null });
+
+  const isDate = (k) => /^\d{4}-\d\d-\d\d$/.test(k);
+  const tidyTag = (t) => String(t).replace(/\s+/g, ' ').trim().slice(0, 30);
+  function cleanSignals(raw) {
+    const out = {};
+    for (const kind of S.KINDS) {
+      const v = raw && raw[kind];
+      if (!v || !Number.isFinite(v.m) || !(v.n > 0)) continue;
+      out[kind] = { m: v.m, n: v.n };
+      if (Number.isFinite(v.lo)) out[kind].lo = v.lo;
+      const st = Object.entries(v.st || {}).filter(([k, x]) => /^[drca]$/.test(k) && Array.isArray(x) && x.every(Number.isFinite));
+      if (st.length) out[kind].st = Object.fromEntries(st);
+      if (Array.isArray(v.line) && v.line.length < 200 && v.line.every((x) => x === null || Number.isFinite(x))) out[kind].line = v.line;
+    }
+    return Object.keys(out).length ? out : null;
+  }
 
   // Accepts only the shape this app writes, so a damaged backup can't break it.
   function clean(raw) {
@@ -15,31 +31,55 @@
     if (raw.need >= 300 && raw.need <= 720) out.need = Math.round(raw.need);
     if (typeof raw.lastImport === 'number') out.lastImport = raw.lastImport;
     for (const [k, v] of Object.entries(raw.labels || {})) if (/^[drcsab]$/.test(v)) out.labels[k] = v;
+    for (const [k, v] of Object.entries(raw.types || {})) if (['hr', 'hrv', 'rr', 'temp', 'x'].includes(v)) out.types[k] = v;
+    for (const [date, list] of Object.entries(raw.tags || {})) {
+      const names = isDate(date) && Array.isArray(list) ? [...new Set(list.map(tidyTag).filter(Boolean))].slice(0, 30) : [];
+      if (names.length) out.tags[date] = names;
+    }
+    if (Array.isArray(raw.myTags)) out.myTags = [...new Set(raw.myTags.map(tidyTag).filter(Boolean))].slice(0, 30);
+    if (Array.isArray(raw.cant)) out.cant = raw.cant.filter((x) => Number.isFinite(x) && x > 0).sort((a, b) => a - b);
     for (const [date, n] of Object.entries(raw.nights || {})) {
-      if (!/^\d{4}-\d\d-\d\d$/.test(date) || !n || !Array.isArray(n.sessions) || !n.sessions.length) continue;
+      if (!isDate(date) || !n || !Array.isArray(n.sessions) || !n.sessions.length) continue;
       const ok = n.sessions.every((s) => Number.isFinite(s.start) && Array.isArray(s.segs) && s.segs.length &&
         s.segs.every((g) => Array.isArray(g) && g[0] > 0 && g[0] < 3000 && /^[drcsa]$/.test(g[1])));
       if (!ok) continue;
       out.nights[date] = { source: String(n.source || ''), sessions: n.sessions.map((s) => ({ start: s.start, segs: s.segs })) };
       if (n.manual) out.nights[date].manual = true;
       if (n.skip) out.nights[date].skip = true;
+      const v = cleanSignals(n.v);
+      if (v) out.nights[date].v = v;
     }
     return out;
   }
 
+  // If a file failed to load or the saved data can't be read, show that and never save over it.
+  const ready = !!(S && S.KINDS && S.TAGS && S.quality && window.HealthFile && window.Mascot);
+  let broken = false;
   let data = blank();
-  if (DEMO) {
-    data.nights = S.buildNights(S.parse(window.demoExport(100)).samples);
+  if (DEMO && ready) {
+    const sample = S.parse(window.demoExport(100));
+    const now = S.dateKey(new Date());
+    data.nights = S.applyVitals(S.buildNights(sample.samples), sample.vitals, now).nights;
+    for (let i = 0; i < 60; i++) {
+      const key = S.addDays(now, -i);
+      const list = [i % 8 === 2 && 'Alcohol', i % 6 === 3 && 'Late coffee', i % 19 === 4 && 'Stress'].filter(Boolean);
+      if (list.length) data.tags[key] = list;
+      if (i % 13 === 3) data.cant.unshift(S.midnight(key) + 25 * 60000);
+    }
     data.lastImport = Date.now();
   } else {
-    try { data = clean(JSON.parse(localStorage.getItem(KEY))); } catch { /* start empty */ }
+    try {
+      if (!ready) throw new Error('part of the app is missing');
+      data = clean(JSON.parse(localStorage.getItem(KEY)));
+    } catch { broken = true; }
   }
   function save() {
+    if (broken) return false;
     if (DEMO) return true;
     try { localStorage.setItem(KEY, JSON.stringify(data)); return true; } catch { return false; }
   }
 
-  const ui = { tab: 'today', range: 30, tonight: null };
+  const ui = { tab: 'today', range: 30, tonight: null, signal: 'hr', tagNight: null };
   const today = () => S.dateKey(new Date());
 
   // ---------- small helpers ----------
@@ -164,16 +204,17 @@
     round ? s('circle', { class: cls, cx: 5, cy: 5, r: 3 }) : s('rect', { class: cls, width: 10, height: 10, rx: 2 }));
 
   // One value per day, as bars or a line, with an optional dashed reference line.
-  function series({ dates, values, kind, max, ticks, tickText, ref, label, describe, resting }) {
+  function series({ dates, values, kind, min = 0, max, band, ticks, tickText, ref, label, describe, resting }) {
     const W = chartWidth();
     const x0 = 34;
     const top = 18;
     const H = 130;
     const slot = (W - x0 - 4) / dates.length; // room for the end dot
-    const y = (v) => top + H - (H * v) / max;
+    const y = (v) => top + H - (H * (v - min)) / (max - min);
     const svg = s('svg', { class: 'chart', viewBox: `0 0 ${W} ${top + H + 24}`, role: 'img', tabindex: 0, 'aria-label': label });
+    if (band) svg.append(s('rect', { class: 'f-band', x: x0, y: y(Math.min(max, band.to)), width: W - x0, height: Math.max(1, y(Math.max(min, band.from)) - y(Math.min(max, band.to))) }));
     for (const t of ticks) {
-      svg.append(s('line', { class: t === 0 ? 's-axis' : 's-grid', x1: x0, x2: W, y1: y(t), y2: y(t) }));
+      svg.append(s('line', { class: t === min ? 's-axis' : 's-grid', x1: x0, x2: W, y1: y(t), y2: y(t) }));
       svg.append(s('text', { x: x0 - 6, y: y(t) + 4, 'text-anchor': 'end' }, tickText(t)));
     }
     if (kind === 'bar') {
@@ -235,11 +276,230 @@
     return svg;
   }
 
+  // Heart rate through one night, on the same time axis as the stages above it.
+  function heartLine(m, line) {
+    const W = chartWidth();
+    const x0 = 46;
+    const H = 70;
+    const known = line.filter((v) => v != null);
+    const axis = niceAxis(known);
+    const slot = ((W - x0) * S.SLOT) / m.span;
+    const y = (v) => 6 + H - (H * (v - axis.min)) / (axis.max - axis.min);
+    const svg = s('svg', { class: 'chart', viewBox: `0 0 ${W} ${H + 12}`, role: 'img', tabindex: 0, 'aria-label': `Heart rate through the night, from ${Math.round(Math.min(...known))} to ${Math.round(Math.max(...known))} beats per minute` });
+    for (const t of [axis.min, axis.max]) {
+      svg.append(s('line', { class: 's-grid', x1: x0, x2: W, y1: y(t), y2: y(t) }), s('text', { x: 0, y: y(t) + 4 }, axis.text(t)));
+    }
+    let run = [];
+    const flush = () => { if (run.length) svg.append(s('polyline', { class: 's-line', points: run.join(' ') })); run = []; };
+    line.forEach((v, i) => { if (v == null) flush(); else run.push(`${Math.min(W - 1, x0 + (i + 0.5) * slot)},${y(v)}`); });
+    flush();
+    const readout = h('p', { class: 'readout', 'aria-live': 'polite' });
+    interactive(svg, line, x0, slot, H + 12, readout, (i) => `${clock(m.bed + i * S.SLOT * S.MIN)}: ${line[i] == null ? 'no reading' : `${Math.round(line[i])} bpm`}`, 'Heart rate through the night');
+    return [readout, svg];
+  }
+
+  function niceAxis(values) {
+    const lo = Math.min(...values);
+    const hi = Math.max(...values);
+    const step = [0.2, 0.5, 1, 2, 5, 10, 20, 50, 100].find((x) => (hi - lo) / x <= 4) || 200;
+    const min = Math.floor(lo / step) * step;
+    const max = Math.max(min + step, Math.ceil(hi / step) * step);
+    const ticks = Array.from({ length: Math.round((max - min) / step) + 1 }, (_, i) => (i ? min + i * step : min));
+    return { min, max, ticks, text: (t) => (step < 1 ? t.toFixed(1) : String(Math.round(t))) };
+  }
+
+  // ---------- body signals ----------
+  const SIGNALS = {
+    hr: { name: 'Heart rate', tab: 'Heart', unit: 'bpm' },
+    hrv: { name: 'HRV', tab: 'HRV', unit: 'ms' },
+    rr: { name: 'Breathing rate', tab: 'Breath', unit: 'a minute' },
+    temp: { name: 'Wrist temperature', tab: 'Temp', unit: '\u00b0C' },
+  };
+  const figure = (kind, v) => v.toFixed(S.PLACES[kind]);
+  const withUnit = (kind, v) => `${figure(kind, v)} ${SIGNALS[kind].unit}`;
+
+  function signalGrid(date) {
+    return h('div', { class: 'signals' }, S.signals(date, data.nights).map((x) => h('div', {},
+      h('span', { class: 'muted' }, SIGNALS[x.kind].name),
+      h('b', {}, x.value == null ? 'No data' : withUnit(x.kind, x.value)),
+      x.value == null ? null : h('span', { class: 'muted' }, !x.base ? `Usual range after ${S.BASE_NIGHTS} nights`
+        : `${{ above: '\u25b2 Above', below: '\u25bc Below', usual: 'Within' }[x.place]} usual ${figure(x.kind, x.base.from)} to ${figure(x.kind, x.base.to)}`),
+      x.lowest != null ? h('span', { class: 'muted' }, `Lowest ${figure(x.kind, x.lowest)}`) : null)));
+  }
+
+  function bodyView() {
+    const now = today();
+    const dates = Object.keys(data.nights).filter((k) => k <= now && S.usable(data.nights, k) && data.nights[k].v).sort();
+    const last = dates.pop();
+    if (!last) {
+      const pet = window.Mascot.draw('good');
+      pet.classList.add('large');
+      return [h('section', { class: 'card' }, pet,
+        h('h2', {}, 'No body signals yet'),
+        h('p', {}, 'Your watch can record heart rate, HRV, breathing rate and wrist temperature while you sleep. Bring them in to see how they move with your sleep.'),
+        h('button', { class: 'btn main wide', onclick: historySheet }, 'Upload past history'),
+        h('button', { class: 'btn wide', onclick: bodySheet }, 'Add them to the shortcut'),
+        h('p', { class: 'muted' }, 'Wrist temperature needs an Apple Watch Series 8 or later, or an Ultra.'))];
+    }
+    const kind = ui.signal;
+    const days = Array.from({ length: 30 }, (_, i) => S.addDays(last, i - 29));
+    const values = days.map((d) => S.valueOn(data.nights, d, kind));
+    const known = values.filter((v) => v != null);
+    const base = S.usual(S.addDays(last, 1), data.nights, kind);
+    const axis = known.length ? niceAxis(base ? [...known, base.from, base.to] : known) : null;
+    return [
+      h('section', { class: 'card' },
+        h('h2', {}, last === now ? 'Last night' : shortDay(last)),
+        signalGrid(last),
+        h('p', { class: 'muted' }, 'Usual means your own last 28 nights. Being outside it now and then is normal.')),
+      h('section', { class: 'card' },
+        h('h2', {}, 'Last 30 nights'),
+        h('div', { class: 'seg', role: 'group', 'aria-label': 'Signal' }, S.KINDS.map((k) =>
+          h('button', { 'aria-pressed': String(k === kind), onclick: () => { ui.signal = k; render(); } }, SIGNALS[k].tab))),
+        axis ? series({
+          dates: days, values, kind: 'line', min: axis.min, max: axis.max, band: base, ticks: axis.ticks, tickText: axis.text,
+          label: `${SIGNALS[kind].name} by night`, describe: (i) => `${shortDay(days[i])}: ${values[i] == null ? 'no data' : withUnit(kind, values[i])}`,
+          resting: `${SIGNALS[kind].name}, average ${withUnit(kind, known.reduce((a, b) => a + b, 0) / known.length)}`,
+        }) : h('p', { class: 'muted' }, `No ${SIGNALS[kind].name.toLowerCase()} in the last 30 nights.`),
+        axis && base ? h('div', { class: 'legend' }, h('span', {}, swatch('f-band'), 'Your usual range')) : null),
+      stageCard(now),
+      patternCard(now),
+    ];
+  }
+
+  function stageCard(now) {
+    const by = S.byStage(data.nights, now, 30);
+    const kinds = ['hr', 'hrv', 'rr'];
+    if (!kinds.some((k) => Object.values(by[k]).some((v) => v != null))) return null;
+    return h('section', { class: 'card' }, h('h2', {}, 'By sleep stage'),
+      h('p', { class: 'muted' }, 'Your averages over the last 30 nights.'),
+      h('table', {},
+        h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Stage'), h('th', { scope: 'col' }, 'Heart rate'), h('th', { scope: 'col' }, 'HRV'), h('th', { scope: 'col' }, 'Breathing'))),
+        h('tbody', {}, [['d', 'Deep'], ['c', 'Core'], ['r', 'REM'], ['a', 'Awake']].map(([st, name]) =>
+          h('tr', {}, h('th', { scope: 'row' }, name), kinds.map((k) => h('td', {}, by[k][st] == null ? '\u2013' : figure(k, by[k][st]))))))));
+  }
+
+  const OUTCOMES = {
+    length: ['Length', 'On your longest nights', 'your shortest'],
+    deep: ['Deep', 'On nights with the most deep sleep', 'nights with the least'],
+    rem: ['REM', 'On nights with the most REM', 'nights with the least'],
+    awake: ['Awake', 'On nights with the most time awake', 'nights with the least'],
+  };
+  function patternCard(now) {
+    const found = S.patterns(data.nights, now);
+    if (found.nights < found.required) {
+      return h('section', { class: 'card' }, h('h2', {}, 'What moves together'),
+        h('p', {}, `Needs ${found.required} nights with body signals from the last 90. You have ${found.nights}.`));
+    }
+    const clear = found.pairs.filter((p) => p.clear).sort((a, b) => Math.abs(b.r) - Math.abs(a.r));
+    return h('section', { class: 'card' }, h('h2', {}, 'What moves together'),
+      clear.length ? h('div', { class: 'findings' }, clear.map((p) => h('p', {},
+        `${OUTCOMES[p.outcome][1]}, `, h('b', {}, `${SIGNALS[p.kind].name === 'HRV' ? 'HRV' : SIGNALS[p.kind].name.toLowerCase()} was ${p.r > 0 ? 'higher' : 'lower'}`),
+        `: ${withUnit(p.kind, p.high)}, against ${figure(p.kind, p.low)} on ${OUTCOMES[p.outcome][2]}.`)))
+        : h('p', {}, `No clear link yet in ${found.nights} nights.`),
+      h('details', {}, h('summary', {}, 'Every combination'),
+        h('div', { class: 'scroll' }, h('table', {},
+          h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'With more'), S.KINDS.map((k) => h('th', { scope: 'col' }, SIGNALS[k].tab)))),
+          h('tbody', {}, Object.keys(OUTCOMES).map((o) => h('tr', {}, h('th', { scope: 'row' }, OUTCOMES[o][0]), S.KINDS.map((k) => {
+            const p = found.pairs.find((x) => x.kind === k && x.outcome === o);
+            return h('td', {}, p.r == null ? 'Too few' : p.clear ? (p.r > 0 ? 'Higher' : 'Lower') : 'No link');
+          }))))))),
+      h('p', { class: 'muted' }, `From ${found.nights} nights. Moving together doesn't show which one causes the other.`));
+  }
+
+  // ---------- tags and "can't sleep" ----------
+  function tagChips(date, after) {
+    const box = h('div', { class: 'chips' });
+    const draw = () => {
+      const on = data.tags[date] || [];
+      const names = [...new Set([...S.TAGS, ...data.myTags, ...on])];
+      box.replaceChildren(...names.map((name) => h('button', { class: 'chip', 'aria-pressed': String(on.includes(name)), onclick: () => {
+        const next = on.includes(name) ? on.filter((x) => x !== name) : [...on, name];
+        if (next.length) data.tags[date] = next; else delete data.tags[date];
+        save(); draw(); if (after) after();
+      } }, name)));
+    };
+    draw();
+    const input = h('input', { type: 'text', maxlength: 30, placeholder: 'Something else', 'aria-label': 'New tag' });
+    const add = () => {
+      const typed = tidyTag(input.value);
+      if (!typed) return;
+      const name = [...S.TAGS, ...data.myTags].find((x) => x.toLowerCase() === typed.toLowerCase()) || typed;
+      if (!S.TAGS.includes(name) && !data.myTags.includes(name)) data.myTags.push(name);
+      if (!(data.tags[date] || []).includes(name)) data.tags[date] = [...(data.tags[date] || []), name];
+      input.value = '';
+      save(); draw(); if (after) after();
+    };
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') add(); });
+    return [box, h('div', { class: 'inline' }, input, h('button', { class: 'btn', onclick: add }, 'Add'))];
+  }
+
+  function tagCard(now) {
+    const pick = ui.tagNight || (new Date().getHours() >= 17 ? 'tonight' : 'last');
+    const choose = (which) => () => { ui.tagNight = which; render(); };
+    return h('section', { class: 'card' }, h('h2', {}, 'What affected your sleep?'),
+      h('div', { class: 'seg', role: 'group', 'aria-label': 'Night' },
+        h('button', { 'aria-pressed': String(pick === 'last'), onclick: choose('last') }, 'Last night'),
+        h('button', { 'aria-pressed': String(pick === 'tonight'), onclick: choose('tonight') }, 'Tonight')),
+      tagChips(pick === 'last' ? now : S.addDays(now, 1)),
+      h('p', { class: 'muted' }, 'Tag good nights too. That comparison shows what really matters.'));
+  }
+
+  const isNight = () => { const x = new Date().getHours(); return x >= 20 || x < 6; };
+  function cantCard() {
+    const last = data.cant[data.cant.length - 1];
+    const recent = last && Date.now() - last < 8 * 3600000;
+    return h('section', { class: 'card' }, h('h2', {}, "Can't sleep?"),
+      recent ? h('div', { class: 'row', role: 'status' }, h('p', {}, `Logged at ${clock(last)}.`),
+        h('button', { class: 'link', onclick: () => { data.cant.pop(); save(); render(); } }, 'Undo'))
+        : h('p', { class: 'muted' }, "Tap when you've been trying to fall asleep for a while."),
+      h('button', { class: recent ? 'btn wide' : 'btn main wide', onclick: () => {
+        if (last && Date.now() - last < 5 * 60000) return; // a double tap isn't a second time
+        data.cant.push(Date.now());
+        save(); render();
+      } }, recent ? 'Still awake, log again' : "I can't sleep"));
+  }
+
+  function sleeplessCard(now) {
+    const by = S.tapsByNight(data.cant);
+    const end = Object.keys(by).some((k) => k > now) ? S.addDays(now, 1) : now;
+    const weeks = S.sleeplessWeeks(by, end, 12);
+    const month = S.sleepless(by, end, 30);
+    const before = S.sleepless(by, S.addDays(end, -30), 30);
+    const nights = (n) => `${n} night${n === 1 ? '' : 's'}`;
+    return h('section', { class: 'card' }, h('h2', {}, "Nights you couldn't sleep"),
+      data.cant.length ? [
+        h('p', {}, h('b', {}, nights(month)), ` in the last 30, ${before} in the 30 before.`),
+        series({ dates: weeks.map((w) => w.from), values: weeks.map((w) => w.nights), kind: 'bar', max: 7, ticks: [0, 7], tickText: String, label: "Nights you couldn't sleep, by week",
+          describe: (i) => `Week from ${day(weeks[i].from, { day: 'numeric', month: 'short' })}: ${nights(weeks[i].nights)}`, resting: 'Nights a week, last 12 weeks' }),
+        weeks.slice(-4).reduce((n, w) => n + w.nights, 0) >= 12 ? h('p', { class: 'note' }, "That's three or more nights a week this past month. If it goes on, it's worth talking to a doctor.") : null,
+      ] : h('p', { class: 'muted' }, 'Nothing logged. Use the button on Today when you can\'t fall asleep.'));
+  }
+
+  function impactCard(now) {
+    const list = S.impact(data.tags, data.nights, data.cant, now);
+    return h('section', { class: 'card' }, h('h2', {}, 'What affects your sleep'),
+      list.length ? h('div', { class: 'findings' }, list.map(({ tag, on, off, enough }) => {
+        const facts = [];
+        if (enough) {
+          if (on.quality != null && off.quality != null) facts.push(`Quality ${Math.round(on.quality)}, against ${Math.round(off.quality)} on other nights.`);
+          facts.push(`Slept ${dur(on.slept)}, against ${dur(off.slept)}.`);
+          if (on.hr != null && off.hr != null) facts.push(`Heart rate ${Math.round(on.hr)}, against ${Math.round(off.hr)}.`);
+          if (on.sleepless) facts.push(`Couldn't sleep on ${on.sleepless} of ${on.nights}, against ${off.sleepless} of ${off.nights}.`);
+        } else facts.push(`Needs ${S.COMPARE_NIGHTS} nights to compare.`);
+        return h('div', { class: 'stack' },
+          h('div', { class: 'row' }, h('b', {}, tag), h('span', { class: 'muted' }, `${on.nights} night${on.nights === 1 ? '' : 's'}`)),
+          h('p', { class: enough ? null : 'muted' }, facts.join(' ')));
+      })) : h('p', { class: 'muted' }, 'Tag nights on Today, or open any night below, and the differences show up here.'),
+      list.length ? h('p', { class: 'muted' }, 'From the last 90 nights. Untagged nights count as nights without it. Under 10 nights, treat it as a hint.') : null);
+  }
+
   // ---------- pieces ----------
   const qualityLevel = (n) => (n >= 80 ? ['good', 'Good'] : n >= 60 ? ['warn', 'Fair'] : ['bad', 'Poor']);
   function partValue(p) {
     if (p.unit === 'min') return dur(p.value);
     if (p.unit === '%') return `${Math.round(p.value * 100)}%`;
+    if (p.unit === 'body') return p.value ? `${p.value} outside usual` : 'As usual';
     if (p.unit === 'count') return p.value ? String(p.value) : 'None';
     return p.value < 5 ? 'On time' : `${dur(p.value)} off`;
   }
@@ -258,6 +518,8 @@
         h('div', {}, h('span', { class: 'muted' }, 'Woke up'), h('b', {}, clock(m.wake)))),
       m.naps ? h('p', { class: 'muted' }, `Includes ${dur(m.naps)} of naps.`) : null,
       m.staged ? stages(m) : null,
+      night.v && night.v.hr && night.v.hr.line ? heartLine(m, night.v.hr.line) : null,
+      night.v ? signalGrid(date) : null,
       q ? h('div', { class: 'parts' }, q.parts.map((p) => {
         const fill = h('i');
         fill.style.width = `${Math.round(p.got * 100)}%`;
@@ -285,6 +547,7 @@
     const last = S.latest(data.nights, now);
     if (!last) return empty();
     const out = [];
+    if (isNight()) out.push(cantCard());
     if (last !== now) {
       out.push(h('section', { class: 'card' },
         h('h2', {}, "Last night isn't in yet"),
@@ -329,6 +592,8 @@
     out.push(h('section', { class: 'card' },
       h('div', { class: 'row' }, h('h2', {}, last === now ? 'Last night' : shortDay(last)), h('button', { class: 'link', onclick: () => nightSheet(last) }, 'Fix')),
       nightBody(last)));
+    out.push(tagCard(now));
+    if (!isNight()) out.push(cantCard());
     return out;
   }
 
@@ -368,6 +633,7 @@
 
     const all = Object.keys(data.nights).filter((k) => k <= now).sort().reverse();
     const inRange = all.filter((k) => k >= dates[0]);
+    const taps = S.tapsByNight(data.cant);
     return [
       h('div', { class: 'seg', role: 'group', 'aria-label': 'Period' }, [14, 30, 90].map((n) =>
         h('button', { 'aria-pressed': String(ui.range === n), onclick: () => { ui.range = n; render(); } }, `${n} nights`))),
@@ -377,6 +643,8 @@
         series({ dates, values: slept, kind: 'bar', max: sleepMax, ticks: every(sleepMax, 120), tickText: hours, ref: { value: data.need, name: `Need ${dur(data.need)}` }, label: 'Hours slept by night', describe: say(slept, dur), resting: avgS == null ? 'No nights' : `Average ${dur(avgS)}` })),
       h('section', { class: 'card' }, h('h2', {}, 'Sleep quality'),
         series({ dates, values: scores, kind: 'line', max: 100, ticks: [0, 50, 100], tickText: String, label: 'Sleep quality by night', describe: say(scores, (v) => `${v} of 100`), resting: avgQ == null ? 'No scored nights' : `Average ${Math.round(avgQ)} of 100` })),
+      impactCard(now),
+      sleeplessCard(now),
       h('section', { class: 'card' },
         h('div', { class: 'row' }, h('h2', {}, 'Nights'), h('button', { class: 'btn', onclick: () => editSheet(null) }, 'Add a night')),
         h('ul', { class: 'nights' },
@@ -385,7 +653,9 @@
             const n = data.nights[k];
             const q = S.quality(k, data.nights);
             return h('li', {}, h('button', { onclick: () => nightSheet(k) },
-              h('span', { class: 'stack' }, shortDay(k), n.skip ? h('span', { class: 'muted' }, 'Left out') : n.manual ? h('span', { class: 'muted' }, 'Added by hand') : null),
+              h('span', { class: 'stack' }, shortDay(k), n.skip ? h('span', { class: 'muted' }, 'Left out') : n.manual ? h('span', { class: 'muted' }, 'Added by hand') : null,
+                data.tags[k] ? h('span', { class: 'muted' }, data.tags[k].join(', ')) : null,
+                taps[k] ? h('span', { class: 'muted' }, `Couldn't sleep, ${clock(taps[k][0])}`) : null),
               h('span', { class: 'r' }, dur(S.totalAsleep(n))),
               h('span', { class: 'r' }, q ? String(q.score) : '–')));
           }))),
@@ -414,11 +684,17 @@
       h('section', { class: 'card' }, h('h2', {}, 'Apple Health'),
         h('p', { class: 'muted' }, data.lastImport ? `Last import: ${new Date(data.lastImport).toLocaleDateString('en', { weekday: 'long', day: 'numeric', month: 'long' })}, ${clock(data.lastImport)}.` : 'Nothing imported yet.'),
         h('button', { class: 'btn wide', onclick: setupSheet }, 'How to build the shortcut'),
+        h('button', { class: 'btn wide', onclick: bodySheet }, 'Add body signals to the shortcut'),
         h('button', { class: 'btn wide', onclick: historySheet }, 'Upload past history')),
       h('section', { class: 'card' }, h('h2', {}, 'How the numbers work'),
         h('p', {}, h('b', {}, 'Debt'), ' adds up how far each of your last 14 nights fell short of your need. Last night counts in full and each older night counts 12% less than the next. Extra sleep and naps pay it back. Nights without data are treated like your average night.'),
-        h('p', {}, h('b', {}, 'Quality'), ' is out of 100: staying asleep 25, deep sleep 20, REM 20, usual timing 20, long wake-ups 15. Full marks take 1h deep, 1h 30m REM, 95% asleep, no wake-ups over 5 minutes, and timing within 30 minutes of usual.'),
+        h('p', {}, h('b', {}, 'Quality'), ' is out of 100: staying asleep 25, deep sleep 20, REM 20, usual timing 20, long wake-ups 15. With body signals, a sixth part worth 20 compares heart rate, HRV and breathing with your own usual, and the total is scaled back to 100. Full marks take 1h deep, 1h 30m REM, 95% asleep, no wake-ups over 5 minutes, and timing within 30 minutes of usual.'),
+        h('p', {}, h('b', {}, 'Wrist temperature'), ' never changes the score. Room heat, illness, alcohol and the menstrual cycle all move it.'),
         h('p', { class: 'muted' }, 'Quality is this app\'s own formula, not a medical score. A watch estimates sleep stages, so trust the trend more than one night.')),
+      data.myTags.length ? h('section', { class: 'card' }, h('h2', {}, 'Your own tags'),
+        data.myTags.map((name) => h('div', { class: 'row' }, h('span', {}, name),
+          h('button', { class: 'link', 'aria-label': `Remove ${name}`, onclick: () => { data.myTags = data.myTags.filter((x) => x !== name); save(); render(); } }, 'Remove'))),
+        h('p', { class: 'muted' }, 'Removing a tag hides it from new nights. Nights already tagged keep it.')) : null,
       h('section', { class: 'card' }, h('h2', {}, 'Your data'),
         h('p', { class: 'muted' }, 'Everything is stored only on this device. Deleting the app from your Home Screen deletes it too, so keep a backup now and then.'),
         h('button', { class: 'btn wide', onclick: backup }, 'Save a backup'),
@@ -459,46 +735,75 @@
       h('button', { class: 'link', onclick: setupSheet }, "I haven't built the shortcut yet"));
   }
 
+  // Saves new sleep and body signals in one go. Null if the phone has no room.
+  function absorb(got, fillOnly) {
+    const nights = S.buildNights(got.samples);
+    const merged = S.mergeNights(data.nights, nights, fillOnly);
+    const body = S.applyVitals(merged.nights, got.vitals, today());
+    const old = data;
+    data = { ...data, nights: body.nights, lastImport: fillOnly ? data.lastImport : Date.now() };
+    if (!save()) { data = old; return null; }
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    ui.tonight = null;
+    render();
+    return { nights, added: merged.added, updated: merged.updated, body: body.changed };
+  }
+  const readings = (bags) => S.KINDS.reduce((n, k) => n + bags[k].n, 0);
+  const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
   function takeText(text, message) {
     const say = (...kids) => message.replaceChildren(h('div', { class: 'note stack' }, kids));
     if (!text || !text.trim()) { say('The clipboard is empty. Run the shortcut first, then import.'); return; }
-    const p = S.parse(text, data.labels);
-    const unknown = Object.keys(p.unknown);
-    if (unknown.length) { askLabels(unknown, text, message); return; }
-    if (!p.samples.length) {
+    const p = S.parse(text, data.labels, data.types);
+    if (Object.keys(p.unknown).length || Object.keys(p.unknownTypes).length) { askNames(p, text, message); return; }
+    if (!p.samples.length && !readings(p.vitals)) {
       say(p.badDates ? 'The dates came through in the wrong format. In the shortcut, set both dates to ISO 8601 and turn on the time.'
-        : "That doesn't look like a sleep export. Run the Sleep Export shortcut, then import straight away.");
+        : p.untyped ? 'Numbers came through without saying what they are. In the shortcut, add Type as the fifth item in Text.'
+          : "That doesn't look like a sleep export. Run the Sleep Export shortcut, then import straight away.");
       return;
     }
-    const nights = S.buildNights(p.samples);
-    if (!Object.keys(nights).length) { say('The export only has time in bed, with no sleep in it.'); return; }
-    const old = data;
-    const merged = S.mergeNights(data.nights, nights);
-    data = { ...data, nights: merged.nights, lastImport: Date.now() };
-    if (!save()) { data = old; say("This device is out of storage for the app, so nothing was imported."); return; }
-    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-    render();
-    const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+    const done = absorb(p, false);
+    if (!done) { say('This device is out of storage for the app, so nothing was imported.'); return; }
     const skipped = p.badDates + p.badLines;
-    say(h('b', {}, merged.added || merged.updated ? `Added ${count(merged.added, 'night')}, updated ${merged.updated}.` : 'Already up to date.'),
+    say(h('b', {}, done.added || done.updated ? `Added ${count(done.added, 'night')}, updated ${done.updated}.` : done.body ? 'Your nights were already up to date.' : 'Already up to date.'),
+      done.body ? `Body signals added to ${count(done.body, 'night')}.` : null,
+      p.untyped ? `${count(p.untyped, 'number')} came through without saying what they are. Add Type as the fifth item in Text.` : null,
       skipped ? `${count(skipped, 'line')} couldn't be read.` : null,
-      nights[today()] ? null : "Last night isn't in the export. Your watch may not have synced yet.");
+      done.nights[today()] ? null : "Last night isn't in the export. Your watch may not have synced yet.");
   }
 
-  // Health's stage names depend on the phone's language, so ask once about any we don't know.
-  function askLabels(unknown, text, message) {
-    const options = [['', 'Choose…'], ['d', 'Deep sleep'], ['r', 'REM sleep'], ['c', 'Core sleep'], ['s', 'Asleep, no stage'], ['a', 'Awake'], ['b', 'In bed']];
-    const picks = unknown.map((u) => [u, h('select', {}, options.map(([v, t]) => h('option', { value: v }, t)))]);
+  // Health's names depend on the phone's language, so ask once about any we don't know.
+  function askNames(p, text, message) {
+    const ask = (names, store, options) => names.map((u) => [store, u, h('select', {}, [['', 'Choose\u2026'], ...options].map(([v, t]) => h('option', { value: v }, t)))]);
+    const picks = [
+      ...ask(Object.keys(p.unknown), 'labels', [['d', 'Deep sleep'], ['r', 'REM sleep'], ['c', 'Core sleep'], ['s', 'Asleep, no stage'], ['a', 'Awake'], ['b', 'In bed']]),
+      ...ask(Object.keys(p.unknownTypes), 'types', [['hr', 'Heart rate'], ['hrv', 'Heart rate variability'], ['rr', 'Breathing rate'], ['temp', 'Wrist temperature'], ['x', 'Something else, ignore it']]),
+    ];
     message.replaceChildren(h('div', { class: 'note' }, h('p', {}, 'Your iPhone uses names I don\'t know yet. What do they mean?'),
-      picks.map(([u, sel]) => h('label', { class: 'field' }, `“${u}”`, sel)),
+      picks.map(([, u, sel]) => h('label', { class: 'field' }, `\u201c${u}\u201d`, sel)),
       h('button', { class: 'btn main wide', onclick: () => {
-        if (picks.some(([, sel]) => !sel.value)) return;
-        for (const [u, sel] of picks) data.labels[u] = sel.value;
+        if (picks.some(([, , sel]) => !sel.value)) return;
+        for (const [store, u, sel] of picks) data[store][u] = sel.value;
         save();
         takeText(text, message);
       } }, 'Save and import')));
   }
 
+  function bodySheet() {
+    openSheet('Add body signals',
+      h('p', {}, 'This adds heart rate, HRV, breathing rate and wrist temperature to the shortcut you already have.'),
+      h('p', { class: 'note' }, 'First, touch and hold Sleep Export in Shortcuts and tap Duplicate. If anything goes wrong, you still have the copy.'),
+      h('ol', { class: 'steps' },
+        h('li', {}, 'Edit ', h('b', {}, SHORTCUT), '. Right after Find Health Samples, add ', h('b', {}, 'Add to Variable'), ' and name the variable Samples. It should add the Health Samples just above it.'),
+        h('li', {}, 'Below that, add another ', h('b', {}, 'Find Health Samples'), ' followed by another ', h('b', {}, 'Add to Variable'), ' (Samples again) for each of these, with Limit off:',
+          h('ul', {}, h('li', {}, 'Heart Rate, last 1 day'), h('li', {}, 'Heart Rate Variability, last 7 days'), h('li', {}, 'Respiratory Rate, last 7 days'), h('li', {}, 'Wrist Temperature, last 7 days (skip it if it isn\'t listed)'))),
+        h('li', {}, 'In ', h('b', {}, 'Repeat with Each'), ', replace Health Samples with the variable Samples.'),
+        h('li', {}, 'In ', h('b', {}, 'Text'), ', add a | at the end and one more Repeat Item. Tap it and pick ', h('b', {}, 'Type'), '.'),
+        h('li', {}, 'Run it and allow access to the new data.')),
+      h('p', { class: 'muted' }, 'If Start Date or Value disappears from a Repeat Item, tap it and choose Health Sample as its type.'),
+      h('p', { class: 'muted' }, 'Set your sleep to the last 7 days too, or this will be slow. Heart rate covers one day because your watch records it all the time, so import daily, or fill gaps with Upload past history.'),
+      h('button', { class: 'btn main wide', onclick: importSheet }, 'Ready, go to Import'));
+  }
   function setupSheet() {
     openSheet('Build the shortcut',
       h('p', {}, 'You do this once, on your iPhone, in the Shortcuts app. Names can differ slightly between iOS versions.'),
@@ -515,7 +820,8 @@
         h('li', {}, 'Run it once and allow access to Health.')),
       h('p', { class: 'note' }, 'If it complains about too much data, go to Settings, Apps, Shortcuts, Advanced and turn on Allow Sharing Large Amounts of Data.'),
       h('p', { class: 'muted' }, 'To bring in older nights, use Upload past history in Settings.'),
-      h('button', { class: 'btn main wide', onclick: importSheet }, 'Ready, go to Import'));
+      h('button', { class: 'btn main wide', onclick: importSheet }, 'Ready, go to Import'),
+      h('button', { class: 'btn wide', onclick: bodySheet }, 'Then add body signals'));
   }
 
   function historySheet() {
@@ -530,30 +836,28 @@
       say('Reading… keep this screen open.');
       let got;
       try {
-        got = await window.HealthFile.read(file, data.labels, (part) => say(`Reading… ${Math.round(part * 100)}%. Keep this screen open.`));
+        got = await window.HealthFile.read(file, data.labels, data.types, (part) => say(`Reading… ${Math.round(part * 100)}%. Keep this screen open.`));
       } catch (err) {
         say(err.friendly ? err.message : "This file couldn't be read. Try exporting it again.");
         return;
       }
       if (mine !== run) return;
-      if (Object.keys(got.unknown).length) { say('This looks like shortcut text with new stage names. Paste it through Import instead.'); return; }
-      const nights = S.buildNights(got.samples);
-      const dates = Object.keys(nights).sort();
-      if (!dates.length) { say("There's no sleep in this file."); return; }
-      const old = data;
-      const merged = S.mergeNights(data.nights, nights, true);
-      data = { ...data, nights: merged.nights };
-      if (!save()) { data = old; say("This device is out of storage for the app, so nothing was imported."); return; }
-      if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-      ui.tonight = null;
-      render();
+      if (Object.keys(got.unknown).length) { say("This looks like shortcut text with names the app doesn't know. Paste it through Import instead."); return; }
+      if (!got.samples.length && !readings(got.vitals)) { say("There's no sleep in this file."); return; }
+      say('Almost done\u2026');
+      await new Promise((r) => setTimeout(r, 50));
+      const done = absorb(got, true);
+      if (!done) { say('This device is out of storage for the app, so nothing was imported.'); return; }
+      const dates = Object.keys(done.nights).sort();
+      if (!dates.length) { say(`Body signals added to ${count(done.body, 'night')}.`); return; }
       const long = { day: 'numeric', month: 'long', year: 'numeric' };
-      say(h('b', {}, `Found ${dates.length} nights, added ${merged.added}.`),
+      say(h('b', {}, `Found ${dates.length} nights, added ${done.added}.`),
+        `Body signals added to ${count(done.body, 'night')}.`,
         `They run from ${day(dates[0], long)} to ${day(dates[dates.length - 1], long)}.`,
         got.bad ? `${got.bad} entries couldn't be read.` : null);
     };
     openSheet('Upload past history',
-      h('p', {}, 'Your iPhone can save everything in Health as one file. This app reads only the sleep from it, here on this device.'),
+      h('p', {}, 'Your iPhone can save everything in Health as one file. This app reads only sleep, heart rate, HRV, breathing rate and wrist temperature from it, here on this device.'),
       h('ol', { class: 'steps' },
         h('li', {}, 'In the Health app, tap your picture at the top right.'),
         h('li', {}, 'Tap ', h('b', {}, 'Export All Health Data'), ' and wait. It can take several minutes.'),
@@ -569,6 +873,10 @@
     openSheet(day(date, { weekday: 'long', day: 'numeric', month: 'long' }),
       nightBody(date),
       night.source ? h('p', { class: 'muted' }, night.manual ? night.source : `Recorded by ${night.source}.`) : null,
+      h('h3', {}, 'What affected it?'),
+      tagChips(date, render),
+      (S.tapsByNight(data.cant)[date] || []).map((t) => h('div', { class: 'row' }, h('p', {}, `Couldn't sleep at ${clock(t)}.`),
+        h('button', { class: 'link', onclick: () => { data.cant = data.cant.filter((x) => x !== t); save(); render(); nightSheet(date); } }, 'Remove'))),
       h('button', { class: 'btn wide', onclick: () => editSheet(date) }, 'Correct the times'),
       h('button', { class: 'btn wide', onclick: () => {
         if (night.skip) delete night.skip; else night.skip = true;
@@ -609,7 +917,10 @@
         if (span - awake < 10) return bad('That leaves no time asleep. Check the times.');
         if (!date && data.nights[key]) return bad('That day already has data. Open it from the list to correct it.');
         const skip = data.nights[key] && data.nights[key].skip;
+        const v = data.nights[key] && data.nights[key].v;
         data.nights[key] = S.manualNight(start, end, awake);
+        // Averages still hold, but the overnight line and stage split belonged to the old times.
+        if (v) data.nights[key].v = Object.fromEntries(Object.entries(v).map(([k, x]) => [k, { m: x.m, n: x.n, ...(x.lo == null ? {} : { lo: x.lo }) }]));
         if (skip) data.nights[key].skip = true;
         if (!save()) return bad("This couldn't be saved. The device is out of storage for the app.");
         render();
@@ -656,8 +967,14 @@
   }
 
   // ---------- start ----------
-  const views = { today: ['Today', todayView], history: ['History', historyView], settings: ['Settings', settingsView] };
+  const views = { today: ['Today', todayView], history: ['History', historyView], body: ['Body', bodyView], settings: ['Settings', settingsView] };
   function render() {
+    if (broken) {
+      $('view').replaceChildren(h('section', { class: 'card' }, h('h2', {}, "The app didn't load properly"),
+        h('p', {}, 'Your sleep data has not been changed. Check your internet, then try again.'),
+        h('button', { class: 'btn main wide', onclick: () => location.reload() }, 'Try again')));
+      return;
+    }
     const [title, view] = views[ui.tab];
     $('title').textContent = title;
     $('view').replaceChildren(...[
@@ -669,7 +986,7 @@
     });
   }
   document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => { ui.tab = b.dataset.tab; render(); scrollTo(0, 0); }));
-  $('import').addEventListener('click', importSheet);
+  $('import').addEventListener('click', () => { if (!broken) importSheet(); });
 
   let width = innerWidth;
   addEventListener('resize', () => { if (innerWidth !== width) { width = innerWidth; render(); } });
