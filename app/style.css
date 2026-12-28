@@ -171,6 +171,7 @@ input[type="range"] { width: 100%; height: 44px; margin: 0; accent-color: var(--
 
 ol.steps { margin: 0; padding-left: 22px; display: grid; gap: 12px; }
 ol.steps ul { padding-left: 18px; margin: 4px 0 0; }
+.recipe { margin: 8px 0; padding: 12px 14px; border-radius: 12px; background: var(--page); border: 1px solid var(--border); font: 14px/1.4 ui-monospace, Consolas, monospace; white-space: pre-wrap; }
 
 dialog {
   width: min(560px, 100%); max-width: 100%; max-height: 92dvh; margin: auto auto 0; padding: 0;

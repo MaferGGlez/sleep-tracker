@@ -59,37 +59,74 @@
     return Date.UTC(+y, mo - 1, +d, +h, +mi, +s) - offset * MIN;
   }
 
-  // Each line: start | end | stage or number | source | type
-  // The type is only needed for numbers (heart rate and so on), so older shortcuts still work.
+  // The shortcut's text comes in two shapes, and one text may hold both.
+  // Rows, one line per sample: start | end | stage or number | source | type
+  //   The type is only needed for numbers (heart rate and so on), so older shortcuts still work.
+  // Lists, much faster to make on the phone because nothing is handled one by one:
+  //   #Heart Rate, then #Start and every start time, then #Value and every value.
+  //   Sleep has #End and #Source as well.
+  const COLUMN = /^(start|end|value|source)\b/;
+  const isSleep = (name) => /sleep|sueno/.test(tidyLabel(name));
+
   function parse(text, custom, types) {
     const S = root.Sleep;
-    const out = { samples: [], vitals: S.newBags(), unknown: {}, unknownTypes: {}, untyped: 0, badDates: 0, badLines: 0 };
-    for (const raw of String(text).split(/\r?\n/)) {
-      const line = raw.trim();
-      if (!line) continue;
-      const parts = line.split('|').map((p) => p.trim());
-      if (parts.length < 3) { out.badLines++; continue; }
-      const start = parseDate(parts[0]);
-      const end = parseDate(parts[1]);
-      if (Number.isNaN(start) || Number.isNaN(end)) { out.badDates++; continue; }
-      const number = /^\d+(?:[.,]\d+)?/.exec(parts[2]);
-      const type = parts[4] || '';
-      if (number && !(LOOKUP[parts[2]] && (!type || /sleep|sueno/.test(tidyLabel(type))))) {
-        if (!type) { out.untyped++; continue; }
+    const out = { samples: [], vitals: S.newBags(), unknown: {}, unknownTypes: {}, untyped: 0, badDates: 0, badLines: 0, lists: [] };
+    const take = (from, to, value, source, type) => {
+      const start = parseDate(from);
+      const end = parseDate(to);
+      if (Number.isNaN(start) || Number.isNaN(end)) { out.badDates++; return; }
+      const number = /^\d+(?:[.,]\d+)?/.exec(value);
+      if (number && !(LOOKUP[value] && (!type || isSleep(type)))) {
+        if (!type) { out.untyped++; return; }
         const kind = S.kindOf(type, types);
         if (!kind) out.unknownTypes[tidyLabel(type)] = true;
         else if (kind !== 'x' && !S.addReading(out.vitals, kind, start, end, parseFloat(number[0].replace(',', '.')))) out.badLines++;
-        continue;
+        return;
       }
-      if (end <= start || end - start > 24 * 60 * MIN) { out.badLines++; continue; }
-      const stage = stageOf(parts[2], custom);
+      if (end <= start || end - start > 24 * 60 * MIN) { out.badLines++; return; }
+      const stage = stageOf(value, custom);
       if (!stage) {
-        const t = tidyLabel(parts[2]);
+        const t = tidyLabel(value);
         out.unknown[t] = (out.unknown[t] || 0) + 1;
+        return;
+      }
+      out.samples.push({ start, end, stage, source });
+    };
+
+    const blocks = [];
+    let block = null;
+    let column = null;
+    for (const raw of String(text).split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line) continue;
+      if (line[0] === '#') {
+        const title = line.slice(1).trim();
+        const known = block && COLUMN.exec(tidyLabel(title));
+        if (known) column = block.cols[known[1]];
+        else { block = { name: title, cols: { start: [], end: [], value: [], source: [] } }; blocks.push(block); column = null; }
         continue;
       }
-      out.samples.push({ start, end, stage, source: parts[3] || '' });
+      const parts = line.split('|').map((p) => p.trim());
+      if (parts.length >= 3 && (!column || !Number.isNaN(parseDate(parts[0])))) take(parts[0], parts[1], parts[2], parts[3] || '', parts[4] || '');
+      else if (column) column.push(line);
+      else out.badLines++;
     }
+
+    // Lists are matched up by position, so one missing entry would shift every reading after it.
+    // Anything that doesn't line up is reported and left out, never guessed.
+    const print = (b) => b.cols.start.join() + '#' + b.cols.value.join();
+    const prints = blocks.map(print);
+    blocks.forEach((b, i) => {
+      const { start, end, value, source } = b.cols;
+      const n = start.length;
+      const sleep = isSleep(b.name);
+      const fits = value.length === n && (end.length === n || (!sleep && !end.length)) && (source.length === n || source.length <= 1);
+      const twin = n > 0 && prints.some((p, j) => j !== i && p === prints[i]);
+      const problem = !fits ? 'uneven' : twin ? 'same' : sleep && value.some((v) => /^\d/.test(v) && !LOOKUP[v]) ? 'wrong' : null;
+      out.lists.push({ name: b.name, n, values: value.length, problem });
+      if (problem) return;
+      for (let k = 0; k < n; k++) take(start[k], end.length ? end[k] : start[k], value[k], source[source.length === 1 ? 0 : k] || '', b.name);
+    });
     return out;
   }
 
@@ -172,6 +209,18 @@
       nights[day] = { source: best.source, sessions: best.sessions };
     }
     return nights;
+  }
+
+  // An import can hold today's date and still have no night for today. Says which case it is.
+  function whyNoNight(p, today) {
+    const from = midnight(today);
+    const latest = p.samples.reduce((t, s) => (isAsleep(s.stage) ? Math.max(t, s.end) : t), 0) || null;
+    const recent = p.samples.filter((s) => s.end > from);
+    const kind = !p.samples.length ? 'nosleep'
+      : recent.some((s) => isAsleep(s.stage)) ? 'short'
+        : recent.length ? 'inbed'
+          : Object.values(p.vitals).some((bag) => bag.t.subarray(0, bag.n).some((t) => t >= from)) ? 'signals' : 'none';
+    return { kind, latest };
   }
 
   // fillOnly: for old history files. Adds missing nights and completes partial ones, nothing else.
@@ -328,7 +377,7 @@
   root.Sleep = {
     MIN, WINDOW, DECAY, MIN_NIGHTS, DEBT_TARGET,
     dateKey, addDays, midnight, tidyLabel, stageOf, parseDate, parse,
-    buildNights, mergeNights, manualNight, metrics, totalAsleep, quality,
+    buildNights, whyNoNight, mergeNights, manualNight, metrics, totalAsleep, quality,
     debtOn, debtIfSleep, latest, suggestNeed, usable,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

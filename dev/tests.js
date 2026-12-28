@@ -327,6 +327,51 @@ test('tags: compares how rested you felt, and copes without check-ins', () => {
   eq([r.on.rested, r.off.rested, S.impact(tags, n, [], '2026-03-20')[0].on.rested], [2, 4, null]);
 });
 
+test('lists give the same nights and readings as rows', () => {
+  const rows = window.demoExport(20);
+  const parts = rows.split('\n').map((l) => l.split('|'));
+  const block = (name, keep, cols) => {
+    const mine = parts.filter(keep);
+    return `#${name}\n` + cols.map(([c, i]) => `#${c}\n${mine.map((p) => p[i]).join('\n')}`).join('\n');
+  };
+  const numbers = (name) => block(name, (p) => p[4] === name, [['Start', 0], ['Value', 2]]);
+  const lists = [block('Sleep', (p) => !p[4] || p[4] === 'Sleep', [['Start', 0], ['End', 1], ['Value', 2], ['Source', 3]]),
+    numbers('Heart Rate'), numbers('Heart Rate Variability'), numbers('Respiratory Rate')].join('\n');
+  const a = S.parse(rows);
+  const b = S.parse(lists);
+  eq(b.lists.map((l) => l.problem), [null, null, null, null]);
+  eq([b.badDates, b.badLines, b.untyped], [0, 0, 0]);
+  eq(S.buildNights(b.samples), S.buildNights(a.samples), 'nights');
+  eq([b.vitals.hr.n, b.vitals.hrv.n, b.vitals.rr.n], [a.vitals.hr.n, a.vitals.hrv.n, a.vitals.rr.n], 'readings');
+  if (!(a.vitals.hr.n > 500)) throw new Error('too few heart rates to mean anything');
+  const both = S.parse(rows + '\n' + numbers('Heart Rate'));
+  eq(both.vitals.hr.n, 2 * a.vitals.hr.n, 'rows and lists in one text');
+});
+test('lists: one source for all, units, and a list with nothing in it', () => {
+  const p = S.parse('#Sleep\n#Start\n2026-03-04T01:00:00\n2026-03-04T02:00:00\n#End\n2026-03-04T02:00:00\n2026-03-04T03:00:00\n#Value\nCore\nREM\n#Source\nWatch\n#Heart Rate\n#Start\n2026-03-04T01:10:00\n#Value\n52 count/min\n#Wrist Temperature\n#Start\n\n#Value\n');
+  eq(p.samples.map((x) => [x.stage, x.source]), [['c', 'Watch'], ['r', 'Watch']]);
+  eq([p.vitals.hr.v[0], p.lists.map((l) => [l.name, l.n, l.problem])], [52, [['Sleep', 2, null], ['Heart Rate', 1, null], ['Wrist Temperature', 0, null]]]);
+});
+test('lists that do not line up are left out, not guessed', () => {
+  const t = (h) => `2026-03-04T0${h}:00:00`;
+  const uneven = S.parse(`#Heart Rate\n#Start\n${t(1)}\n${t(2)}\n#Value\n52`);
+  eq([uneven.vitals.hr.n, uneven.lists[0].problem], [0, 'uneven']);
+  const same = S.parse(`#Heart Rate\n#Start\n${t(1)}\n#Value\n52\n#Heart Rate Variability\n#Start\n${t(1)}\n#Value\n52`);
+  eq([same.vitals.hr.n, same.vitals.hrv.n, same.lists.map((l) => l.problem)], [0, 0, ['same', 'same']]);
+  const wrong = S.parse(`#Sleep\n#Start\n${t(1)}\n#End\n${t(2)}\n#Value\n52\n#Source\nW`);
+  eq([wrong.samples.length, wrong.lists[0].problem, wrong.unknownTypes], [0, 'wrong', {}]);
+});
+test("today's date in an import without a night for today is explained", () => {
+  const why = (text) => S.whyNoNight(S.parse(text), '2026-03-05').kind;
+  const before = '2026-03-04T00:00:00|2026-03-04T07:00:00|Core|W';
+  eq(why(before), 'none');
+  eq(why(before + '\n2026-03-05T03:00:00|2026-03-05T03:00:00|52|W|Heart Rate'), 'signals');
+  eq(why(before + '\n2026-03-04T23:30:00|2026-03-05T07:00:00|In Bed|Phone'), 'inbed');
+  eq(why(before + '\n2026-03-05T01:00:00|2026-03-05T01:05:00|Core|W'), 'short');
+  eq(why('2026-03-05T03:00:00|2026-03-05T03:00:00|52|W|Heart Rate'), 'nosleep');
+  eq(S.whyNoNight(S.parse(before), '2026-03-05').latest, new Date(2026, 2, 4, 7).getTime());
+});
+
 const failed = results.filter((r) => !r[0]).length;
 document.getElementById('summary').textContent = failed ? `${failed} of ${results.length} failed` : `All ${results.length} passed`;
 for (const [ok, name] of results) {

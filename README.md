@@ -15,13 +15,27 @@ Each morning: Import, Run Sleep Export, come back, Import.
 
 ## What the shortcut must produce
 
-One line per Health sample, copied to the clipboard:
+Text copied to the clipboard, in one of two shapes. One text may hold both.
+
+**Lists** (what the app's steps build). Each signal starts with its name, then every start time, then every value. Sleep also has `#End` and `#Source`. Nothing is handled one by one, so it avoids the slow Repeat step.
+
+    #Heart Rate
+    #Start
+    2026-12-27T00:40:00-06:00
+    2026-12-27T00:45:00-06:00
+    #Value
+    52
+    51
+
+Lists are matched by position. If the counts differ, or two signals hold the same readings, the app leaves them out and says why.
+
+**Rows** (the original shortcut, still supported). One line per Health sample:
 
     start | end | stage or number | source | type
     2026-12-27T00:36:00-06:00|2026-12-27T00:57:00-06:00|Core|Apple Watch|Sleep
     2026-12-27T00:40:00-06:00|2026-12-27T00:40:00-06:00|52|Apple Watch|Heart Rate
 
-Dates are ISO 8601 with the time. The type is only needed for numbers, so the original four-part shortcut keeps working. If the phone names a stage or type in a way the app doesn't know, the app asks once what it means.
+Dates are ISO 8601 with the time. In rows, the type is only needed for numbers. If the phone names a stage or type in a way the app doesn't know, the app asks once what it means.
 
 ## The numbers
 

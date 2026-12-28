@@ -845,25 +845,56 @@
   const readings = (bags) => S.KINDS.reduce((n, k) => n + bags[k].n, 0);
   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
+  // Each sentence gets its own line, or they would run together.
+  const noteOf = (kids) => h('div', { class: 'note stack' }, kids.flat().filter(Boolean).map((k) => (typeof k === 'string' ? h('p', {}, k) : k)));
+
   function takeText(text, message) {
-    const say = (...kids) => message.replaceChildren(h('div', { class: 'note stack' }, kids));
+    const say = (...kids) => message.replaceChildren(noteOf(kids));
     if (!text || !text.trim()) { say('The clipboard is empty. Run the shortcut first, then import.'); return; }
     const p = S.parse(text, data.labels, data.types);
     if (Object.keys(p.unknown).length || Object.keys(p.unknownTypes).length) { askNames(p, text, message); return; }
+    const lists = listNotes(p.lists);
     if (!p.samples.length && !readings(p.vitals)) {
-      say(p.badDates ? 'The dates came through in the wrong format. In the shortcut, set both dates to ISO 8601 and turn on the time.'
+      say(p.badDates ? 'The dates came through in the wrong format. In the shortcut, set every date to ISO 8601 and turn on the time.'
         : p.untyped ? 'Numbers came through without saying what they are. In the shortcut, add Type as the fifth item in Text.'
-          : "That doesn't look like a sleep export. Run the Sleep Export shortcut, then import straight away.");
+          : lists.length ? lists
+            : "That doesn't look like a sleep export. Run the Sleep Export shortcut, then import straight away.");
       return;
     }
     const done = absorb(p, false);
     if (!done) { say('This device is out of storage for the app, so nothing was imported.'); return; }
     const skipped = p.badDates + p.badLines;
+    const found = [[p.samples.length, 'sleep'], [p.vitals.hr.n, 'heart rate'], [p.vitals.hrv.n, 'HRV'], [p.vitals.rr.n, 'breathing'], [p.vitals.temp.n, 'temperature']];
     say(h('b', {}, done.added || done.updated ? `Added ${count(done.added, 'night')}, updated ${done.updated}.` : done.body ? 'Your nights were already up to date.' : 'Already up to date.'),
       done.body ? `Body signals added to ${count(done.body, 'night')}.` : null,
+      `Entries read: ${found.filter(([n]) => n).map(([n, what]) => `${n} ${what}`).join(', ')}.`,
+      lists,
       p.untyped ? `${count(p.untyped, 'number')} came through without saying what they are. Add Type as the fifth item in Text.` : null,
       skipped ? `${count(skipped, 'line')} couldn't be read.` : null,
-      done.nights[today()] ? null : "Last night isn't in the export. Your watch may not have synced yet.");
+      done.nights[today()] || data.nights[today()] ? null : missingNight(p));
+  }
+
+  function missingNight(p) {
+    const { kind, latest } = S.whyNoNight(p, today());
+    const last = latest ? ` The latest sleep in it ends ${new Date(latest).toLocaleDateString('en', { weekday: 'long', day: 'numeric', month: 'long' })} at ${clock(latest)}.` : '';
+    return {
+      nosleep: "There's no sleep in this text, only body signals, so it can't add a night.",
+      short: 'Last night has less than 10 minutes asleep in it, so it was left out. Your watch may still be syncing.',
+      inbed: `Today's sleep only says In Bed or Awake, with no time asleep, so there's no night to add yet.${last} Your watch may still be syncing.`,
+      signals: `Today's date is only on body signals like heart rate. The sleep for last night isn't in the text.${last} Open Health, then Sleep, to see if it's there, and run the shortcut again.`,
+      none: `Last night isn't in the export.${last} Your watch may not have synced yet.`,
+    }[kind];
+  }
+
+  // What went wrong with any list in the text, in words that say what to fix.
+  function listNotes(lists) {
+    const same = lists.filter((l) => l.problem === 'same').map((l) => l.name);
+    return [
+      ...lists.filter((l) => !l.problem && !l.n).map((l) => `No ${l.name} came through. If you have some in Health, check its dates and that Shortcuts may read it.`),
+      ...lists.filter((l) => l.problem === 'uneven').map((l) => `${l.name} was left out because its lists don't match: ${l.n} start dates and ${l.values} values. In its Text, check the detail picked under each # heading.`),
+      ...lists.filter((l) => l.problem === 'wrong').map((l) => `${l.name} was left out because its values are plain numbers. In its Text, pick the Health Samples from the ${l.name} search.`),
+      same.length ? `${same.join(' and ')} hold the same readings, so they were left out. In each Text, pick the Health Samples from the search right above it.` : null,
+    ].filter(Boolean).map((t) => h('p', {}, t));
   }
 
   // Health's names depend on the phone's language, so ask once about any we don't know.
@@ -883,33 +914,55 @@
       } }, 'Save and import')));
   }
 
+  // One entry per thing the shortcut copies. `name` is what Health calls it.
+  const RECIPES = {
+    sleep: { name: 'Sleep', days: 7, parts: ['Start', 'End', 'Value', 'Source'] },
+    hr: { name: 'Heart Rate', days: 2, parts: ['Start', 'Value'] },
+    hrv: { name: 'Heart Rate Variability', days: 7, parts: ['Start', 'Value'] },
+    rr: { name: 'Respiratory Rate', days: 7, parts: ['Start', 'Value'] },
+    temp: { name: 'Wrist Temperature', days: 7, parts: ['Start', 'Value'] },
+  };
+  const headings = ({ name, parts }) => `#${name}\n${parts.map((p) => `#${p}\n`).join('\n')}`;
+
+  // Shows the headings as well as copying them, so they can still be typed if copying is blocked.
+  function copyHeadings(recipe) {
+    const b = h('button', { class: 'btn wide', onclick: async () => {
+      try { await navigator.clipboard.writeText(headings(recipe)); b.textContent = 'Copied'; } catch { b.textContent = "Couldn't copy, type it instead"; }
+    } }, `Copy ${recipe.name} text`);
+    return b;
+  }
+  const isoNote = 'For dates, set Date Format to ISO 8601 and turn on the time.';
+
   function bodySheet() {
+    const { hr, hrv, rr, temp } = RECIPES;
     openSheet('Add body signals',
-      h('p', {}, 'This adds heart rate, HRV, breathing rate and wrist temperature to the shortcut you already have.'),
-      h('p', { class: 'note' }, 'First, touch and hold Sleep Export in Shortcuts and tap Duplicate. If anything goes wrong, you still have the copy.'),
+      h('p', {}, 'This adds heart rate, HRV, breathing rate and wrist temperature to the shortcut.'),
+      h('p', { class: 'note' }, 'Does your shortcut have Repeat with Each? That\'s the older, slow kind. ', h('button', { class: 'link', onclick: setupSheet }, 'Build the faster one first')),
+      h('p', {}, 'For each signal, add these three just above ', h('b', {}, 'Combine Text'), ':'),
       h('ol', { class: 'steps' },
-        h('li', {}, 'Edit ', h('b', {}, SHORTCUT), '. Right after Find Health Samples, add ', h('b', {}, 'Add to Variable'), ' and name the variable Samples. It should add the Health Samples just above it.'),
-        h('li', {}, 'Below that, add another ', h('b', {}, 'Find Health Samples'), ' followed by another ', h('b', {}, 'Add to Variable'), ' (Samples again) for each of these, with Limit off:',
-          h('ul', {}, h('li', {}, 'Heart Rate, last 1 day'), h('li', {}, 'Heart Rate Variability, last 7 days'), h('li', {}, 'Respiratory Rate, last 7 days'), h('li', {}, 'Wrist Temperature, last 7 days (skip it if it isn\'t listed)'))),
-        h('li', {}, 'In ', h('b', {}, 'Repeat with Each'), ', replace Health Samples with the variable Samples.'),
-        h('li', {}, 'In ', h('b', {}, 'Text'), ', add a | at the end and one more Repeat Item. Tap it and pick ', h('b', {}, 'Type'), '.'),
-        h('li', {}, 'Run it and allow access to the new data.')),
-      h('p', { class: 'muted' }, 'If Start Date or Value disappears from a Repeat Item, tap it and choose Health Sample as its type.'),
-      h('p', { class: 'muted' }, 'Set your sleep to the last 7 days too, or this will be slow. Heart rate covers one day because your watch records it all the time, so import daily, or fill gaps with Upload past history.'),
+        h('li', {}, h('b', {}, 'Find Health Samples'), ' for that signal, sorted by Start Date, oldest first, Limit off.'),
+        h('li', {}, h('b', {}, 'Text'), '. Paste the text copied from below, then insert Health Samples under #Start and pick Start Date, and again under #Value and pick Value. ', isoNote),
+        h('li', {}, h('b', {}, 'Add to Variable'), ': add the Text to Export.')),
+      h('p', { class: 'note' }, 'When you insert Health Samples, use Select Variable and tap the one from the search right above. They all have the same name.'),
+      [hr, hrv, rr, temp].map((r) => h('div', { class: 'stack' }, h('h3', {}, r.name), h('p', { class: 'muted' }, `Start Date is in the last ${r.days} days.${r === temp ? " Skip it if it isn't listed." : ''}`), copyHeadings(r))),
+      h('details', {}, h('summary', {}, 'What the text looks like'), h('pre', { class: 'recipe' }, headings(hr))),
+      h('p', { class: 'muted' }, 'Run it once and allow access to the new data. Heart rate covers two days, so import at least every other day, or fill gaps with Upload past history.'),
       h('button', { class: 'btn main wide', onclick: importSheet }, 'Ready, go to Import'));
   }
   function setupSheet() {
+    const { sleep } = RECIPES;
     openSheet('Build the shortcut',
       h('p', {}, 'You do this once, on your iPhone, in the Shortcuts app. Names can differ slightly between iOS versions.'),
+      h('p', { class: 'note' }, 'Already have one with Repeat with Each? It still works, but this one skips that slow step. Rename the old one so you keep it.'),
       h('ol', { class: 'steps' },
         h('li', {}, 'Tap + to make a new shortcut and name it exactly ', h('b', {}, SHORTCUT), '.'),
         h('li', {}, 'Add ', h('b', {}, 'Find Health Samples'), ' and set:',
-          h('ul', {}, h('li', {}, 'Type is Sleep'), h('li', {}, 'Start Date is in the last 30 days'), h('li', {}, 'Sort by Start Date, oldest first'), h('li', {}, 'Limit off'))),
-        h('li', {}, 'Add ', h('b', {}, 'Repeat with Each'), ', using the Health Samples.'),
-        h('li', {}, 'Inside the repeat, add ', h('b', {}, 'Text'), '. Insert Repeat Item four times with a | between each, then tap each one and pick:',
-          h('ul', {}, h('li', {}, '1st: Start Date'), h('li', {}, '2nd: End Date'), h('li', {}, '3rd: Value'), h('li', {}, '4th: Source')),
-          'For both dates, set Date Format to ISO 8601 and turn on the time.'),
-        h('li', {}, 'After End Repeat, add ', h('b', {}, 'Combine Text'), ': Repeat Results, with New Lines.'),
+          h('ul', {}, h('li', {}, 'Type is Sleep'), h('li', {}, `Start Date is in the last ${sleep.days} days`), h('li', {}, 'Sort by Start Date, oldest first'), h('li', {}, 'Limit off'))),
+        h('li', {}, 'Add ', h('b', {}, 'Text'), ' and paste this into it:', h('pre', { class: 'recipe' }, headings(sleep)), copyHeadings(sleep)),
+        h('li', {}, 'In that Text, insert Health Samples on the empty line under each heading. Tap each one and pick:',
+          h('ul', {}, h('li', {}, '#Start: Start Date'), h('li', {}, '#End: End Date'), h('li', {}, '#Value: Value'), h('li', {}, '#Source: Source')), isoNote),
+        h('li', {}, 'Add ', h('b', {}, 'Add to Variable'), '. Add the Text to a variable named Export.'),
+        h('li', {}, 'Add ', h('b', {}, 'Combine Text'), ': Export, with New Lines.'),
         h('li', {}, 'Add ', h('b', {}, 'Copy to Clipboard'), ', using the Combined Text.'),
         h('li', {}, 'Run it once and allow access to Health.')),
       h('p', { class: 'note' }, 'If it complains about too much data, go to Settings, Apps, Shortcuts, Advanced and turn on Allow Sharing Large Amounts of Data.'),
@@ -926,7 +979,7 @@
       e.target.value = '';
       if (!file) return;
       const mine = ++run;
-      const say = (...kids) => { if (mine === run) message.replaceChildren(h('div', { class: 'note stack' }, kids)); };
+      const say = (...kids) => { if (mine === run) message.replaceChildren(noteOf(kids)); };
       say('Reading… keep this screen open.');
       let got;
       try {
